@@ -13,6 +13,12 @@ enum AppEnvironment {
     private static let revenueCatDefaultOfferingIDInfoPlistKey = "REVENUECAT_DEFAULT_OFFERING_ID"
     private static let supportEmailAddress = "emandipietro@gmail.com"
 
+    #if REMODEX_LOCAL_BUILD
+    nonisolated static let subscriptionsEnabled = false
+    #else
+    nonisolated static let subscriptionsEnabled = true
+    #endif
+
     // Keeps startup logs concise by default while preserving an explicit deep-diagnostics mode.
     // Enable from an Xcode scheme with REMODEX_VERBOSE_LOGGING=1.
     nonisolated static let verboseDiagnosticsEnabled: Bool = {

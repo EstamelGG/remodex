@@ -69,7 +69,7 @@ function runMacOSBridgeService({ env = process.env, platform = process.platform 
   }
 
   startBridge({
-    config,
+    config: { lanDirectEnabled: true, ...config },
     printPairingQr: false,
     onPairingSession(pairingSession) {
       writePairingSession(pairingSession, { env });

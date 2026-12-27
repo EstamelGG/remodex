@@ -135,7 +135,14 @@ final class BridgeControlService {
         }
 
         do {
-            let snapshot = try decoder.decode(BridgeSnapshot.self, from: data)
+            // The CLI intentionally redacts the QR and URLs. Read those only from local files.
+            var fields = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+            let directory = resolveStateDirectory(statusLines: [:])
+            for (key, file) in [("daemonConfig", "daemon-config.json"), ("pairingSession", "pairing-session.json")] {
+                let local = try? Data(contentsOf: directory.appendingPathComponent(file))
+                fields[key] = local.flatMap { try? JSONSerialization.jsonObject(with: $0) }
+            }
+            let snapshot = try decoder.decode(BridgeSnapshot.self, from: JSONSerialization.data(withJSONObject: fields))
             return snapshotWithLocalTrustFallback(snapshot)
         } catch {
             return try await loadFallbackSnapshot(from: result.stdout, invocation: invocation)
@@ -295,7 +302,12 @@ final class BridgeControlService {
 
     // Resolves both the CLI script and the Node runtime from stable absolute paths before the menu bar invokes them.
     private func resolveCLIInvocation() async throws -> BridgeCLIInvocation {
-        let remodexPath = try await resolveExecutable(named: "remodex")
+        let remodexPath: String
+        if usesLocalBridge {
+            remodexPath = localCLI.path
+        } else {
+            remodexPath = try await resolveExecutable(named: "remodex")
+        }
         let nodePath = try await resolveNodePath(for: remodexPath)
         return BridgeCLIInvocation(nodePath: nodePath, remodexPath: remodexPath)
     }
@@ -571,15 +583,68 @@ final class BridgeControlService {
         return .broken(message: message.isEmpty ? "The CLI returned an unknown error." : message)
     }
 
-    private func commandEnvironment(relayOverride: String?) -> [String: String] {
-        guard let relayOverride,
-              !relayOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return [:]
-        }
+    private var localCLI: URL {
+        resolveStateDirectory(statusLines: [:]).appendingPathComponent("local-bridge/bin/remodex.js")
+    }
 
-        return [
-            "REMODEX_RELAY": relayOverride.trimmingCharacters(in: .whitespacesAndNewlines),
-        ]
+    var usesLocalBridge: Bool { fileManager.fileExists(atPath: localCLI.path) }
+
+    private struct RelaySettings: Decodable {
+        let url: String
+        let credentialId: String?
+    }
+
+    func readRoutes() -> (String, BridgeRuntimeStatus?, BridgePairingSession?, Bool) {
+        let directory = resolveStateDirectory(statusLines: [:])
+        let settings: RelaySettings? = readStateFile(named: "private-relay.json", in: directory)
+        return (settings?.url ?? "",
+                readStateFile(named: "bridge-status.json", in: directory),
+                readStateFile(named: "pairing-session.json", in: directory), settings?.credentialId != nil)
+    }
+
+    // Use the same Keychain writer as encrypted phone updates. Never put a secret
+    // in a shell command, the environment, a defaults key or the route snapshot.
+    func savePrivateRelay(_ address: String, token: String?) async throws {
+        let invocation = try await resolveCLIInvocation()
+        let directory = resolveStateDirectory(statusLines: [:])
+        let helper = URL(fileURLWithPath: invocation.remodexPath).resolvingSymlinksInPath()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("src/private-relay-settings.js")
+        guard fileManager.fileExists(atPath: helper.path) else {
+            throw BridgeControlError.invalidSnapshot("Update the local bridge to configure relay tokens.")
+        }
+        var settings = ["url": address.trimmingCharacters(in: .whitespacesAndNewlines)]
+        settings["token"] = token
+        let data = try JSONEncoder().encode(settings)
+        try await Task.detached {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: invocation.nodePath)
+            process.arguments = [helper.path]
+            process.environment = ["REMODEX_DEVICE_STATE_DIR": directory.path, "HOME": NSHomeDirectory()]
+            let input = Pipe()
+            process.standardInput = input
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            try input.fileHandleForWriting.write(contentsOf: data)
+            try input.fileHandleForWriting.close()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                throw BridgeControlError.invalidSnapshot("Check the WSS address, token and Keychain access.")
+            }
+        }.value
+    }
+
+    private func commandEnvironment(relayOverride: String?) -> [String: String] {
+        let config: BridgeDaemonConfig? = readStateFile(named: "daemon-config.json", in: resolveStateDirectory(statusLines: [:]))
+        var environment = [String: String]()
+        if let override = normalizeNonEmptyString(relayOverride) {
+            environment["REMODEX_RELAY"] = override
+        } else if usesLocalBridge {
+            environment["REMODEX_RELAY"] = config?.relayUrl
+            environment["REMODEX_PUSH_SERVICE_URL"] = config?.pushServiceUrl
+        }
+        return environment
     }
 }
 

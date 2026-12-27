@@ -1,5 +1,5 @@
 // FILE: SubscriptionServiceAccessTests.swift
-// Purpose: Verifies the local free-send gate allows 5 attempts before the hard paywall path.
+// Purpose: Verifies access for both metered and local builds.
 // Layer: Unit Test
 // Exports: SubscriptionServiceAccessTests
 // Depends on: XCTest, CodexMobile
@@ -31,10 +31,24 @@ final class SubscriptionServiceAccessTests: XCTestCase {
         XCTAssertFalse(service.hasAppAccess)
     }
 
-    private func makeService() -> SubscriptionService {
+    func testLocalAccessDoesNotConsumeAttemptsOrRequirePurchases() async {
+        let service = makeService(subscriptionsEnabled: false)
+        await service.bootstrap()
+        await service.refreshCustomerInfoSilently()
+        for _ in 0..<7 {
+            service.consumeFreeSendAttemptIfNeeded()
+        }
+
+        XCTAssertEqual(service.bootstrapState, .ready)
+        XCTAssertEqual(service.freeSendCount, 0)
+        XCTAssertFalse(service.hasProAccess)
+        XCTAssertTrue(service.hasAppAccess)
+    }
+
+    private func makeService(subscriptionsEnabled: Bool = true) -> SubscriptionService {
         let suiteName = "SubscriptionServiceAccessTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName) ?? .standard
         defaults.removePersistentDomain(forName: suiteName)
-        return SubscriptionService(defaults: defaults)
+        return SubscriptionService(defaults: defaults, subscriptionsEnabled: subscriptionsEnabled)
     }
 }

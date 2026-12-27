@@ -44,7 +44,8 @@ extension CodexService {
         serverURL: String,
         token: String,
         role: String? = nil,
-        performInitialSync: Bool = true
+        performInitialSync: Bool = true,
+        route: MacConnectionRoute = .shared
     ) async throws {
         guard !isConnecting else {
             lastErrorMessage = "Connection already in progress"
@@ -54,21 +55,56 @@ extension CodexService {
         isConnecting = true
         defer { isConnecting = false }
 
-        await prepareForConnectionAttempt(preserveReconnectIntent: true)
-
         let normalizedServerURL = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let url = try validateConnectionURL(normalizedServerURL)
+        guard route != .lan || isDirectLANURL(url) else { throw CodexServiceError.disconnected }
         try await requestLocalNetworkAuthorizationIfNeeded(for: url)
+        let trimmedToken: String
+        if route == .privateRelay {
+            guard self.route(for: normalizedServerURL) == .privateRelay, url.scheme == "wss",
+                  let mac = currentTrustedMacRecord, mac.macDeviceId == normalizedRelayMacDeviceId else {
+                throw CodexServiceError.disconnected
+            }
+            trimmedToken = mac.privateRelayToken ?? ""
+        } else {
+            trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard trimmedToken.isEmpty || validRelayToken(trimmedToken) else {
+            throw CodexServiceError.invalidInput("Invalid relay token.")
+        }
+        var candidate: CodexWebSocketTransport?
+        if route != .shared, isConnected {
+            // Probe with a separate socket. Leave the current socket and its receive buffer intact
+            // until the new endpoint accepts the upgrade and the Mac is still idle.
+            let device = normalizedRelayMacDeviceId
+            do {
+                candidate = try await establishWebSocketConnection(url: url, token: trimmedToken, role: role)
+            } catch {
+                lastRouteFailure[route] = Date()
+                throw error
+            }
+            guard !Task.isCancelled, isIdleForRouteChange, device == normalizedRelayMacDeviceId,
+                  route == self.route(for: normalizedServerURL) else {
+                candidate?.cancel()
+                throw CancellationError()
+            }
+        }
+        await prepareForConnectionAttempt(preserveReconnectIntent: true)
         let serverIdentity = canonicalServerIdentity(for: url)
-        if let previousIdentity = connectedServerIdentity, previousIdentity != serverIdentity {
+        let sameMac = connectedMacDeviceId != nil && connectedMacDeviceId == normalizedRelayMacDeviceId
+        if let previousIdentity = connectedServerIdentity, previousIdentity != serverIdentity && !sameMac {
             resetThreadRuntimeStateForServerSwitch()
         }
         connectedServerIdentity = serverIdentity
+        connectionRoute = route
 
-        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let transport: CodexWebSocketTransport
         do {
-            transport = try await establishWebSocketConnection(url: url, token: trimmedToken, role: role)
+            if let candidate {
+                transport = candidate
+            } else {
+                transport = try await establishWebSocketConnection(url: url, token: trimmedToken, role: role)
+            }
         } catch {
             let friendlyMessage = userFacingConnectError(
                 error: error,
@@ -89,9 +125,9 @@ extension CodexService {
             usesManualWebSocketTransport = false
             webSocketConnection = connection
             startReceiveLoop(with: connection)
-        case .manualTCP(let connection):
+        case .manualTCP(let connection, let initialBytes):
             usesManualWebSocketTransport = true
-            manualWebSocketReadBuffer = Data()
+            manualWebSocketReadBuffer = initialBytes
             webSocketConnection = connection
             startManualReceiveLoop(with: connection)
         case .urlSession(let session, let task):
@@ -101,11 +137,12 @@ extension CodexService {
             startReceiveLoop(with: task)
         }
         clearHydrationCaches()
-        let isTrustedReconnectAttempt = hasTrustedReconnectContext
+        let isTrustedReconnectAttempt = route == .shared && hasTrustedReconnectContext
 
         do {
-            try await performSecureHandshake()
+            try await performSecureHandshake(privateRoom: route == .privateRelay ? url.lastPathComponent : nil)
 
+            connectedMacDeviceId = normalizedRelayMacDeviceId
             isConnected = true
             lastErrorMessage = nil
             try await initializeSession()
@@ -117,6 +154,8 @@ extension CodexService {
                 secureConnectionState = .encrypted
             }
 
+            lastRouteFailure[route] = nil
+            if route == .privateRelay { privateRelayAuthFailed = false }
             startWebSocketKeepAliveLoop()
             startSyncLoop()
             // Push registration is best-effort and talks to the bridge, so it must not
@@ -128,13 +167,19 @@ extension CodexService {
                 schedulePostConnectSyncPass()
             }
             Task { @MainActor [weak self] in
-                await self?.refreshBridgeManagedState(
-                    allowAvailableBridgeUpdatePrompt: self?.isAppInForeground ?? false
-                )
+                await self?.refreshPrivateRelay()
+                await self?.refreshBridgeManagedState()
                 self?.startGPTLoginSyncIfNeeded()
                 await self?.syncBridgeKeepMacAwakePreferenceIfNeeded()
             }
         } catch {
+            if route != .shared && !isConnected {
+                // An unverified discovery result must never invalidate the saved pairing.
+                cancelCurrentSocketConnection()
+                restoreTrustedPairPresentationState()
+                resetSecureTransportState(preservePendingQRBootstrapState: true)
+                throw error
+            }
             let shouldResetSavedSession = recordTrustedReconnectFailureIfNeeded(
                 isTrustedReconnectAttempt: isTrustedReconnectAttempt
             )
@@ -183,8 +228,6 @@ extension CodexService {
         supportsTurnPagination = true
         supportsThreadGoals = true
         hasPresentedThreadForkBridgeUpdatePrompt = false
-        hasPresentedMinimumBridgePackageUpdatePrompt = false
-        lastPresentedAvailableBridgePackageVersion = nil
         clearAllRunningState()
         readyThreadIDs.removeAll()
         failedThreadIDs.removeAll()
@@ -493,16 +536,22 @@ extension CodexService {
     // Classifies socket failures so transient relay hiccups reconnect, while dead pairings are forgotten.
     func handleReceiveError(
         _ error: Error,
-        relayCloseCode: NWProtocolWebSocket.CloseCode? = nil
+        relayCloseCode: NWProtocolWebSocket.CloseCode? = nil,
+        source: StaticString = #function
     ) {
         if Task.isCancelled {
             return
         }
-
+        #if DEBUG
+        if AppEnvironment.verboseDiagnosticsEnabled {
+            print("[ROUTE] Dropped \(connectionRoute.rawValue) from \(source) type=\(type(of: error)) code=\((error as NSError).code) timeout=\(isRecoverableTransientConnectionError(error))")
+        }
+        #endif
         cancelCurrentSocketConnection()
 
         cancelRuntimeSettingsUpdates()
-        let disposition = receiveErrorDisposition(for: error, relayCloseCode: relayCloseCode)
+        recordRouteDisconnect()
+        let disposition = receiveErrorDisposition(for: error, relayCloseCode: connectionRoute == .shared ? relayCloseCode : nil)
         isConnected = false
         isInitialized = false
         shouldAutoReconnectOnForeground = disposition.shouldAutoReconnectOnForeground
@@ -716,8 +765,6 @@ extension CodexService {
         supportsThreadGoals = true
         goalByThreadID.removeAll()
         hasPresentedThreadForkBridgeUpdatePrompt = false
-        hasPresentedMinimumBridgePackageUpdatePrompt = false
-        lastPresentedAvailableBridgePackageVersion = nil
         clearAllRunningState()
         readyThreadIDs.removeAll()
         failedThreadIDs.removeAll()
@@ -867,7 +914,8 @@ extension CodexService {
         // Foreground relay drops should reconnect too, otherwise Stop disappears mid-run.
         let shouldAttemptAutoRecovery = !shouldClearSavedRelaySession
             && explicitRelayDropMessage == nil
-            && (shouldRetryRelayConnection
+            && ((connectionRoute != .shared && isConnected)
+                || shouldRetryRelayConnection
                 || isRecoverableTransientConnectionError(error)
                 || isBenignDisconnect)
 
@@ -1308,6 +1356,38 @@ extension CodexService {
         }
     }
 
+    enum RelayNetwork {
+        case direct, privateRelay, shared, lan, tailscale, privateNetwork, remote
+    }
+
+    // Only expose the host. A live socket URL also carries the pairing session in its path.
+    func relayEndpoint(for mac: CodexTrustedMacRecord) -> (network: RelayNetwork, host: String)? {
+        let isLive = isConnected && normalizedRelayMacDeviceId == mac.macDeviceId
+        let liveURL = isLive ? (connectedServerIdentity ?? normalizedRelayURL) : nil
+        guard let address = (liveURL ?? mac.relayURL)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: address),
+              let scheme = url.scheme?.lowercased(), scheme == "ws" || scheme == "wss",
+              let host = url.host?.lowercased(), !host.isEmpty else {
+            return nil
+        }
+
+        if isLive && connectionRoute == .lan {
+            return (.direct, url.port.map { "\(host):\($0)" } ?? host)
+        }
+        if isLive && connectionRoute == .privateRelay { return (.privateRelay, host) }
+        if isTailscaleMagicDNSHost(host) {
+            return (.tailscale, host)
+        }
+        // A shared 100.64/10 address alone doesn't identify the VPN provider.
+        if isCarrierGradePrivateIPv4Host(host) {
+            return (.privateNetwork, host)
+        }
+        if requiresLocalNetworkAuthorization(for: url) || isLoopbackHost(host) || host == "[::1]" {
+            return (.lan, host)
+        }
+        return (isLive ? .shared : .remote, host)
+    }
+
     func requiresLocalNetworkAuthorization(for url: URL) -> Bool {
         guard let host = url.host?.lowercased() else {
             return false
@@ -1332,7 +1412,12 @@ extension CodexService {
             || isLocalIPv6Host(host)
     }
 
-    private func isPrivateIPv4Host(_ host: String) -> Bool {
+    func isDirectLANURL(_ url: URL) -> Bool {
+        url.scheme == "ws" && url.path == "/direct" && url.port == 19876
+            && url.host.map(isPrivateIPv4Host) == true
+    }
+
+    func isPrivateIPv4Host(_ host: String) -> Bool {
         let octets = host.split(separator: ".").compactMap { Int($0) }
         guard octets.count == 4 else {
             return false
@@ -1368,6 +1453,7 @@ extension CodexService {
     }
 
     private func isLocalIPv6Host(_ host: String) -> Bool {
+        guard host.contains(":") else { return false }
         let normalized = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         return normalized.hasPrefix("fe80:")
             || normalized.hasPrefix("fc")

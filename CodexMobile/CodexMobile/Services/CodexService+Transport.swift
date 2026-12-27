@@ -569,7 +569,7 @@ extension CodexService {
                     if decoded.isSecure {
                         // Secure control or encrypted envelope — must stay on MainActor.
                         self.processIncomingWireText(text)
-                    } else if let rpcResult = decoded.rpcResult {
+                    } else if self.connectionRoute == .shared, self.secureSession == nil, let rpcResult = decoded.rpcResult {
                         self.handleDecodedRPCResult(rpcResult, rawText: text)
                     }
                 }
@@ -652,7 +652,7 @@ extension CodexService {
                         let decoded = decodedPayload.classification
                         if decoded.isSecure {
                             self.processIncomingWireText(text)
-                        } else if let rpcResult = decoded.rpcResult {
+                        } else if self.connectionRoute == .shared, self.secureSession == nil, let rpcResult = decoded.rpcResult {
                             self.handleDecodedRPCResult(rpcResult, rawText: text)
                         }
                     }
@@ -692,17 +692,25 @@ extension CodexService {
             tls: (endpoint.scheme == "wss") ? NWProtocolTLS.Options() : nil,
             tcp: NWProtocolTCP.Options()
         )
+        let route = route(for: url.absoluteString)
+        if route == .lan { parameters.prohibitedInterfaceTypes = [.cellular] }
         let connection = NWConnection(host: NWEndpoint.Host(endpoint.host), port: endpoint.port, using: parameters)
         let waitConfiguration = CodexConnectionReadyWaitConfiguration(
             logLabel: "manual TCP websocket",
-            timeoutNanoseconds: 12_000_000_000,
-            timeoutMessage: "Connection timed out after 12s while opening the direct relay socket."
+            timeoutNanoseconds: route == .shared ? 12_000_000_000 : 3_000_000_000,
+            timeoutMessage: "Connection timed out while opening the direct relay socket."
         )
 
         codexLogPairingTransport("opening manual TCP websocket")
         try await waitUntilManualConnectionReady(connection, configuration: waitConfiguration)
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(route == .shared ? 12 : 3))
+            connection.cancel()
+        }
+        defer { timeout.cancel() }
+        let initialBytes: Data
         do {
-            try await performManualWebSocketHandshake(on: connection, url: url, token: token, role: role)
+            initialBytes = try await performManualWebSocketHandshake(on: connection, url: url, token: token, role: role)
             codexLogPairingTransport("manual TCP websocket connected")
         } catch {
             connection.cancel()
@@ -727,7 +735,7 @@ extension CodexService {
             }
         }
 
-        return .manualTCP(connection)
+        return .manualTCP(connection, initialBytes)
     }
 
     // Uses Network.framework directly for remote relays and as a fallback when URLSession
@@ -746,7 +754,8 @@ extension CodexService {
         var additionalHeaders: [(name: String, value: String)] = []
         if let role, !role.isEmpty {
             additionalHeaders.append((name: "x-role", value: role))
-        } else if !token.isEmpty {
+        }
+        if !token.isEmpty {
             additionalHeaders.append((name: "Authorization", value: "Bearer \(token)"))
         }
         if !additionalHeaders.isEmpty {
@@ -761,8 +770,8 @@ extension CodexService {
         let connection = NWConnection(to: .url(url), using: parameters)
         let waitConfiguration = CodexConnectionReadyWaitConfiguration(
             logLabel: "NWConnection websocket",
-            timeoutNanoseconds: 12_000_000_000,
-            timeoutMessage: "Connection timed out after 12s while opening the relay websocket."
+            timeoutNanoseconds: route(for: url.absoluteString) == .shared ? 12_000_000_000 : 3_000_000_000,
+            timeoutMessage: "Connection timed out while opening the relay websocket."
         )
 
         try await waitUntilConnectionReady(connection, configuration: waitConfiguration)
@@ -798,7 +807,8 @@ extension CodexService {
         var request = URLRequest(url: url)
         if let role, !role.isEmpty {
             request.setValue(role, forHTTPHeaderField: "x-role")
-        } else if !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        }
+        if !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
@@ -965,7 +975,7 @@ extension CodexService {
         url: URL,
         token: String,
         role: String?
-    ) async throws {
+    ) async throws -> Data {
         let key = randomManualWebSocketKey()
         let path = manualWebSocketPath(from: url)
         let hostHeader = url.port.map { "\(url.host ?? ""):\($0)" } ?? (url.host ?? "")
@@ -979,7 +989,8 @@ extension CodexService {
         ]
         if let role, !role.isEmpty {
             requestLines.append("x-role: \(role)")
-        } else if !token.isEmpty {
+        }
+        if !token.isEmpty {
             requestLines.append("Authorization: Bearer \(token)")
         }
         requestLines.append(contentsOf: ["", ""])
@@ -991,10 +1002,9 @@ extension CodexService {
         while true {
             if let range = headerBytes.range(of: Data("\r\n\r\n".utf8)) {
                 let headerData = Data(headerBytes[..<range.upperBound])
-                manualWebSocketReadBuffer = Data(headerBytes[range.upperBound...])
                 try validateManualWebSocketHandshakeResponse(headerData: headerData, key: key)
                 codexLogPairingTransport("manual TCP websocket upgrade accepted")
-                return
+                return Data(headerBytes[range.upperBound...])
             }
             guard let chunk = try await receiveRaw(on: connection) else {
                 throw CodexServiceError.disconnected
@@ -1088,6 +1098,9 @@ extension CodexService {
             }
         }
 
+        guard manualWebSocketReadBuffer.count <= codexWebSocketMaximumMessageSizeBytes + 14 else {
+            throw CodexServiceError.disconnected
+        }
         return false
     }
 
@@ -1123,7 +1136,7 @@ extension CodexService {
             index += 4
         }
 
-        guard buffer.count >= index + payloadLength else { return nil }
+        guard payloadLength <= codexWebSocketMaximumMessageSizeBytes, buffer.count >= index + payloadLength else { return nil }
         var payload = buffer.subdata(in: index..<(index + payloadLength))
         buffer.removeSubrange(0..<(index + payloadLength))
 

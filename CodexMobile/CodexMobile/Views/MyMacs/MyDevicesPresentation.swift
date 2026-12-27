@@ -13,6 +13,7 @@ struct MyDeviceRowModel: Identifiable {
     let secondaryName: String?
     let status: String
     let detail: String?
+    let relay: (network: CodexService.RelayNetwork, host: String)?
     let isCurrent: Bool
     let isConnected: Bool
     let isSwitching: Bool
@@ -20,8 +21,21 @@ struct MyDeviceRowModel: Identifiable {
 
     var id: String { deviceId }
 
+    var connectionMethod: String? {
+        switch relay?.network {
+        case .direct: "LAN Direct"
+        case .privateRelay: "Self-hosted relay"
+        case .shared: "Shared relay"
+        case .lan: "LAN relay"
+        case .tailscale: "Tailscale relay"
+        case .privateNetwork: "Private network relay"
+        case .remote: "Remote relay"
+        case nil: nil
+        }
+    }
+
     var menuSubtitle: String {
-        [status, detail].compactMap { value in
+        [status, connectionMethod, detail].compactMap { value in
             let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed?.isEmpty == false ? trimmed : nil
         }
@@ -71,6 +85,7 @@ enum MyDevicesPresentation {
             secondaryName: identity.secondaryName,
             status: statusLabel(for: trustedMac, codex: codex, switchingDeviceId: switchingDeviceId),
             detail: detailLabel(for: trustedMac, switchingDeviceId: switchingDeviceId),
+            relay: codex.relayEndpoint(for: trustedMac),
             isCurrent: trustedMac.macDeviceId == codex.normalizedCurrentTrustedMacDeviceId,
             isConnected: trustedMac.macDeviceId == codex.normalizedRelayMacDeviceId && codex.isConnected,
             isSwitching: trustedMac.macDeviceId == switchingDeviceId,

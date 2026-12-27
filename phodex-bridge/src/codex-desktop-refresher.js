@@ -747,6 +747,7 @@ function readBridgeConfig({
   const codexBundleId = readFirstDefinedEnv(["REMODEX_CODEX_BUNDLE_ID"], DEFAULT_CODEX_BUNDLE_ID, env);
   return {
     relayUrl,
+    lanDirectEnabled: platform === "darwin" && readOptionalBooleanEnv(["REMODEX_LAN_DIRECT"], env) !== false,
     pushServiceUrl: readFirstDefinedEnv(
       ["REMODEX_PUSH_SERVICE_URL"],
       defaultPushServiceUrl,

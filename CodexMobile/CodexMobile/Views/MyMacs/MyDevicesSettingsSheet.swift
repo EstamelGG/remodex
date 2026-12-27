@@ -23,6 +23,7 @@ struct MyDevicesSettingsSheet: View {
     let onPairWithCode: () -> Void
     let onCancelSwitch: () -> Void
 
+    @State private var editingRelay = false
     @State private var pendingForgetDeviceId: String?
     @State private var pendingSwitchDeviceId: String?
     @State private var visibilityPreferenceRevision = 0
@@ -76,6 +77,33 @@ struct MyDevicesSettingsSheet: View {
                     sectionHeader("Devices")
                 }
 
+                if let currentDevice {
+                    Section {
+                        Button {
+                            editingRelay = true
+                        } label: {
+                            HStack {
+                                Label("Self-hosted relay", systemImage: "server.rack")
+                                Spacer()
+                                Text(privateRelayStatus)
+                                    .font(AppFont.caption())
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: "chevron.right")
+                                    .font(AppFont.caption2())
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        .disabled(!currentDevice.isConnected || isSwitchingMac)
+                        .sheet(isPresented: $editingRelay) {
+                            PrivateRelayEditor(device: currentDevice)
+                        }
+                    } footer: {
+                        Text(currentDevice.isConnected
+                            ? "Remodex tries LAN Direct first, then your relay, then the shared relay."
+                            : "Connect to this Mac to change its relay.")
+                    }
+                }
+
                 Section {
                     addConnectionRow
                     Button("Pair with Code", systemImage: "keyboard", action: handlePairWithCode)
@@ -122,6 +150,13 @@ struct MyDevicesSettingsSheet: View {
         )
     }
 
+    private var privateRelayStatus: String {
+        guard codex.currentTrustedMacRecord?.privateRelayURL != nil else { return "Add" }
+        guard codex.isConnected else { return "Saved" }
+        if codex.privateRelayAuthFailed { return "Check token" }
+        return codex.privateRelayReady ? "Ready" : "Offline"
+    }
+
     // MARK: - Active device (switch only)
 
     @ViewBuilder
@@ -153,6 +188,7 @@ struct MyDevicesSettingsSheet: View {
         )
         .disabled(isSwitchingMac)
         .accessibilityLabel("Active device, \(device.compactDisplayName)")
+        .accessibilityValue(device.menuSubtitle)
         .accessibilityHint("Opens device switcher")
     }
 
@@ -212,7 +248,15 @@ struct MyDevicesSettingsSheet: View {
                 Text(device.menuSubtitle)
                     .font(AppFont.caption())
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let host = device.relay?.host {
+                    Text(verbatim: host)
+                        .font(AppFont.caption2())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
             }
 
             Spacer(minLength: 8)
@@ -325,7 +369,7 @@ struct MyDevicesSettingsSheet: View {
                     .foregroundStyle(.secondary)
             }
 
-            if let detail = device.detail, !detail.isEmpty, !device.isSwitching {
+            if let detail = device.connectionMethod ?? device.detail, !detail.isEmpty, !device.isSwitching {
                 Text("· \(detail)")
                     .foregroundStyle(.secondary)
             }
@@ -504,5 +548,86 @@ struct DeviceSwitchingOverlayView: View {
         }
         .transition(.opacity)
         .zIndex(20)
+    }
+}
+
+private struct PrivateRelayEditor: View {
+    @Environment(CodexService.self) private var codex
+    @Environment(\.dismiss) private var dismiss
+    let device: MyDeviceRowModel
+    @State private var draft = ""
+    @State private var tokenDraft = ""
+    @State private var clearToken = false
+    private var hasToken: Bool {
+        guard let mac = codex.trustedMacRecord(for: device.id) else { return false }
+        return mac.privateRelayToken != nil && draft == mac.privateRelayURL
+    }
+    @State private var saving = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("wss://your-server/relay", text: $draft)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    SecureField(hasToken && !clearToken ? "Token saved • Enter to replace" : "Relay token", text: $tokenDraft)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .disabled(clearToken)
+                    if hasToken {
+                        Toggle("Remove saved token", isOn: $clearToken)
+                    }
+                } header: {
+                    Text(device.compactDisplayName)
+                } footer: {
+                    Text("Enter the token without the Bearer prefix. It syncs over your encrypted connection and is saved in Keychain.")
+                }
+                if codex.privateRelayAuthFailed {
+                    Text("Authentication failed. Check the token on your relay.").foregroundStyle(.red)
+                }
+                if let errorMessage {
+                    Text(errorMessage).foregroundStyle(.red)
+                }
+                Section {
+                    RelayTokenCommand()
+                }
+                if codex.trustedMacRecord(for: device.id)?.privateRelayURL != nil {
+                    Button("Remove relay", role: .destructive) { save("") }
+                }
+            }
+            .navigationTitle("Self-hosted relay")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { save(draft) }
+                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .disabled(saving)
+            .interactiveDismissDisabled(saving)
+            .onAppear { draft = codex.trustedMacRecord(for: device.id)?.privateRelayURL ?? "" }
+            .onChange(of: draft) { _, _ in clearToken = false }
+        }
+    }
+
+    private func save(_ address: String) {
+        saving = true
+        Task {
+            defer { saving = false }
+            do {
+                let token = clearToken || address.isEmpty ? "" : (tokenDraft.isEmpty ? nil : tokenDraft)
+                try await codex.savePrivateRelay(address, token: token, for: device.id)
+                tokenDraft = ""
+                dismiss()
+            } catch {
+                errorMessage = "Couldn’t save the relay. Check the WSS address, token and your Mac connection."
+            }
+        }
     }
 }

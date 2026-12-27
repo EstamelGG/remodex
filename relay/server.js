@@ -5,6 +5,7 @@
 // Depends on: http, ws, ./relay, ./push-service
 
 const http = require("http");
+const { createHash, timingSafeEqual } = require("node:crypto");
 const { monitorEventLoopDelay } = require("perf_hooks");
 const { WebSocketServer } = require("ws");
 const {
@@ -16,7 +17,25 @@ const {
 } = require("./relay");
 const { createPushSessionService } = require("./push-service");
 
+// An unset token is supported for embedded local relays. Reject empty or malformed
+// configured values, and compare fixed-length digests before parsing any payload.
+function relayAuthorizer(token) {
+  if (token === undefined) return () => true;
+  if (typeof token !== "string" || token.length > 256 || !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) {
+    throw new Error("Invalid REMODEX_RELAY_TOKEN. Use 1–256 bearer token characters.");
+  }
+  const digest = (value) => createHash("sha256").update(value).digest();
+  const expected = digest(token);
+  return (req) => {
+    const values = req.headersDistinct.authorization;
+    if (values?.length !== 1) return false;
+    const match = /^Bearer +([^ ]+)$/i.exec(values[0]);
+    return !!match && timingSafeEqual(digest(match[1]), expected);
+  };
+}
+
 function createRelayServer({
+  relayToken = process.env.REMODEX_RELAY_TOKEN,
   enablePushService = false,
   exposeDetailedHealth = false,
   httpRateLimiter = createFixedWindowRateLimiter({ windowMs: 60_000, maxRequests: 120 }),
@@ -26,6 +45,7 @@ function createRelayServer({
   relayOptions = {},
   trustProxy = false,
 } = {}) {
+  const authorized = relayAuthorizer(relayToken);
   const runtimeMetrics = createRuntimeMetrics();
   const pushEnabled = Boolean(enablePushService || pushSessionService);
   const resolvedPushSessionService = pushEnabled
@@ -42,6 +62,11 @@ function createRelayServer({
     : createDisabledPushSessionService();
 
   const server = http.createServer((req, res) => {
+    if (!authorized(req)) {
+      res.setHeader("WWW-Authenticate", "Bearer");
+      res.setHeader("Cache-Control", "no-store");
+      return writeJSON(res, 401, { ok: false, code: "relay_unauthorized", error: "Unauthorized" });
+    }
     void handleHTTPRequest(req, res, {
       exposeDetailedHealth,
       httpRateLimiter,
@@ -59,6 +84,10 @@ function createRelayServer({
   setupRelay(wss, relayOptions);
 
   server.on("upgrade", (req, socket, head) => {
+    if (!authorized(req)) {
+      socket.end("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
     const pathname = safePathname(req.url);
     const loggedPathname = redactRelayPathname(pathname);
     console.log(
@@ -429,6 +458,9 @@ if (require.main === module) {
     ["REMODEX_ENABLE_PUSH_SERVICE", "PHODEX_ENABLE_PUSH_SERVICE"]
   ) ?? false;
   const bindHost = process.env.RELAY_BIND_HOST || "0.0.0.0";
+  if (!["127.0.0.1", "::1", "localhost"].includes(bindHost) && !process.env.REMODEX_RELAY_TOKEN) {
+    throw new Error("Set REMODEX_RELAY_TOKEN before listening on a non-loopback interface.");
+  }
   const { server } = createRelayServer({ enablePushService, trustProxy });
   server.listen(port, bindHost, () => {
     console.log(`[relay] listening on ${bindHost}:${port}`);

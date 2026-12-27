@@ -2,3 +2,11 @@
 // Xcode will load the private file automatically when it exists.
 
 PHODEX_DEFAULT_RELAY_URL =
+
+// Override both values for a locally signed app and its widget.
+// REMODEX_IOS_TEAM = YOUR_TEAM_ID
+// REMODEX_IOS_BUNDLE_ID = com.example.Remodex
+
+// For a local build without subscriptions or message metering, enable both lines.
+// SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) REMODEX_LOCAL_BUILD
+// REVENUECAT_PUBLIC_API_KEY =

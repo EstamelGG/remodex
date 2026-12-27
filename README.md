@@ -10,6 +10,13 @@
 
 Control [Codex](https://openai.com/index/codex/) or [OpenCode](https://opencode.ai/) from your iPhone. Remodex is a local-first open-source bridge + iOS app that keeps the coding runtime on your Mac and lets your phone connect through a paired secure session.
 
+## What's new in this local build
+
+- **Connections** shows how the iPhone reaches each Mac. After QR pairing, Remodex tries **LAN Direct → Self-hosted relay → Shared relay** in that order. A failed route falls back to the next available one. While the app is in the foreground, it checks for a better route every 15 seconds and waits for active work to finish before switching.
+- **LAN Direct** discovers the paired Mac over Bonjour after Wi-Fi changes. Allow Local Network access on the iPhone. Both devices need the same private IPv4 subnet, multicast discovery and access to TCP port 19876. Guest Wi-Fi isolation can prevent direct connections.
+- **[Self-hosted relay and token](#self-hosted-relay-and-token)** adds an authenticated WSS route. Configure it from the Mac menu bar or iPhone. Both include a copyable token generation command.
+- **Local iOS builds** support independent app and widget signing and an optional subscription-free build flag. Bridge version checks run silently. Version information and manual updates remain in Settings.
+
 ## Key App Features
 
 - End-to-end encrypted pairing and chats between your iPhone and Mac
@@ -76,6 +83,7 @@ If you scan the pairing QR with a generic camera or QR reader before installing 
 This repo contains the local bridge, the iOS app target, and their tests:
 
 ```
+├── relay/                        # Standalone HTTP and WebSocket relay
 ├── phodex-bridge/                # Node.js bridge package used by `remodex`
 │   ├── bin/                      # CLI entrypoints
 │   └── src/                      # Bridge runtime, git/workspace handlers, refresh helpers
@@ -85,6 +93,7 @@ This repo contains the local bridge, the iOS app target, and their tests:
 │   │   ├── Views/                # SwiftUI screens and timeline/sidebar components
 │   │   ├── Models/               # RPC, thread, message, and UI models
 │   │   └── Assets.xcassets/      # App icons and UI assets
+│   ├── RemodexMenuBar/           # macOS menu bar companion
 │   ├── CodexMobileTests/         # Unit tests
 │   ├── CodexMobileUITests/       # UI tests
 │   └── BuildSupport/             # Info.plist, xcconfig defaults, and local override templates
@@ -128,27 +137,11 @@ Do not put live OpenAI API keys into the Remodex launchd plist or relay configur
 
 ## Install the Bridge
 
-<sub>Install from npm with `@latest` so you get the newest bridge fixes.</sub>
-
-If you plan to use the macOS menu bar companion, `remodex` must be installed globally and available in your login-shell `PATH`.
-
-```sh
-npm install -g remodex@latest
-```
-
-To update an existing global install later:
-
-```sh
-npm install -g remodex@latest
-```
-
-If the macOS background service is installed, run `remodex restart` after updating. It refreshes the saved Node/CLI paths and LaunchAgent policy used by `launchd` without replacing your pairing state.
-
-If you only want to try Remodex, you can install it from npm and run it without cloning this repository.
+For this checkout's LAN discovery and authenticated relay support, [install the matching Mac bridge](#1-use-the-matching-mac-bridge). The menu bar app can also use a global CLI on the login shell's `PATH` if no local copy is installed.
 
 ## Quick Start
 
-Install the bridge, then run:
+For the source build, follow [the Mac setup below](#1-use-the-matching-mac-bridge). If you already have a global CLI with a primary pairing relay configured, start it with
 
 ```sh
 remodex up
@@ -168,74 +161,112 @@ For now, the daemon-backed trusted reconnect path is macOS-only. If you self-hos
 ## Run Locally
 
 ```sh
-git clone https://github.com/Emanuele-web04/remodex.git
-cd remodex
 ./run-local-remodex.sh
 ```
 
-That launcher starts a local relay, points the bridge at `ws://<your-host>:9000/relay` by default, and prints the pairing QR for the iPhone app.
+Run this from the repository root for a temporary pairing session on a trusted local network. The launcher embeds a relay and starts a foreground bridge. It advertises `ws://<your-host>:9000/relay` by default. Use `--hostname <lan-hostname-or-ip>` to select an address reachable from the phone. Keep this temporary pairing relay on the local network.
 
-For iPhone self-hosting, the recommended path is Tailscale or another stable private network. Plain LAN pairing over `ws://<lan-ip>` on the same Wi-Fi is still available for local testing, but it can be unreliable on some iOS devices even when the relay and Wi-Fi are healthy.
+## Self-hosted relay and token
 
-Options:
+Pair the iPhone with your Mac once using the normal QR flow. The **Self-hosted relay** field adds a second route for trusted reconnects. Keep the original pairing route in **Shared relay override** or `REMODEX_RELAY`. Those settings drive QR bootstrap and do not send the private relay token.
 
-- `./run-local-remodex.sh --hostname <lan-hostname-or-ip>`
-- `./run-local-remodex.sh --relay-url https://<random>.trycloudflare.com`
-- `./run-local-remodex.sh --bind-host 127.0.0.1 --port 9100`
+### 1. Use the matching Mac bridge
 
-If your iPhone is pairing over LAN, use a hostname or IP the phone can actually reach.
+Use the iOS app, `RemodexMenuBar` and bridge from the same checkout. If the local bridge is already running and the phone is paired, skip to step 2.
 
-For a temporary Cloudflare Tunnel, run this in one terminal:
+For a fresh install, run these commands from the repository root on the Mac. The menu bar app looks in `~/.remodex/local-bridge` before checking the global CLI.
 
 ```sh
-cloudflared tunnel --url http://127.0.0.1:9000
+bridge="$HOME/.remodex/local-bridge"
+mkdir -p "$bridge"
+cp -R phodex-bridge/bin phodex-bridge/src phodex-bridge/package*.json "$bridge/"
+(cd "$bridge" && npm ci --omit=dev --ignore-scripts)
 ```
 
-Then pass the generated `https://<random>.trycloudflare.com` URL to the local launcher in another terminal:
+For an existing daemon, run `node "$bridge/bin/remodex.js" restart` to use this copy with the saved pairing configuration. For a new pairing, replace the example URL with a primary relay that both devices can reach without a token, then scan the QR in Remodex.
 
 ```sh
-./run-local-remodex.sh --relay-url https://<random>.trycloudflare.com
+REMODEX_RELAY="wss://pairing.example.org/relay" node "$bridge/bin/remodex.js" up
 ```
 
-The launcher advertises that as `wss://<random>.trycloudflare.com/relay` in the pairing QR while keeping the relay process local.
+If you have no primary relay, use [Run Locally](#run-locally) on your trusted LAN for the first scan. Keep that process running until you have saved and verified the authenticated route. To keep the bridge running in the background afterward, stop the launcher and run the `up` command above with the same LAN pairing URL. The shared fallback only works while its relay is running.
 
-## Custom Relay Endpoint
+### 2. Create a token on your relay host
 
-For a full public self-hosting walkthrough, see [`Docs/self-hosting.md`](Docs/self-hosting.md).
-
-If you want the npm bridge to point at your own setup instead of the package default, override `REMODEX_RELAY` explicitly:
+Use a machine you control with Node.js 24, npm and Python 3. Only the [relay directory](relay/) is needed on that machine. Run the following command once in a private terminal. Both apps offer the same command under **Generate a relay token**.
 
 ```sh
-REMODEX_RELAY="ws://localhost:9000/relay" remodex up
+python3 -c 'import secrets; print(secrets.token_hex(32))'
 ```
 
-For self-hosted iPhone usage, prefer a relay URL reachable over Tailscale or another stable private network. Treat plain local `ws://192.168.x.x` pairing as best-effort rather than the recommended production path on iOS.
+Save the 64-character output in a password manager. Each run creates a different token. Use the **same value** for the server and its paired clients.
 
-A common private setup looks like this:
+In Bash, paste that value at the hidden prompt below. This creates a private configuration file outside the repository and refuses to overwrite an existing file.
 
-1. Run the relay on your Mac, a mini server, or a VPS you control
-2. Put that machine on Tailscale
-3. Set `REMODEX_RELAY` to the Tailscale-reachable `ws://` or `wss://` relay URL
-4. Pair once with QR
-5. Let the iPhone reconnect to the same trusted Mac over that relay later
+```bash
+(
+  set -euC
+  umask 077
+  mkdir -p "$HOME/.config/remodex-relay"
+  read -r -s -p "Relay token: " token
+  printf '\n'
+  [[ "$token" =~ ^[0-9a-f]{64}$ ]] || { echo "Expected 64 hex characters"; exit 1; }
+  printf 'REMODEX_RELAY_TOKEN=%s\n' "$token" > "$HOME/.config/remodex-relay/relay.env"
+)
+```
 
-If that relay is fronting a Mac bridge, the macOS daemon can keep the bridge alive for hands-free reconnects. If you self-host against a non-macOS bridge, the same relay path still works, but automatic background service management is not built in yet.
+### 3. Start the relay
 
-Reverse-proxy subpaths work too, so a hosted relay behind Traefik can live under the same domain as other APIs:
+From the repository root on the relay host, install the locked dependencies and start the server. Run it as a regular user. The example keeps port 8941 on loopback for a TLS proxy on the same machine.
 
 ```sh
-REMODEX_RELAY="wss://api.example.com/remodex/relay" remodex up
+cd relay
+npm ci --omit=dev --ignore-scripts
+RELAY_BIND_HOST=127.0.0.1 PORT=8941 REMODEX_TRUST_PROXY=true \
+  node --env-file="$HOME/.config/remodex-relay/relay.env" server.js
 ```
 
-In that setup, the public endpoints can look like this:
+This runs in the foreground. For automatic restarts, use the same working directory, Node executable, environment file and three settings in your service manager. Set the file path explicitly for the service account. The standalone server requires a token when listening outside loopback. Always configure a token behind a proxy, even on loopback.
 
-- `wss://api.example.com/remodex/relay`
-- `https://api.example.com/remodex/v1/push/session/register-device`
-- `https://api.example.com/remodex/v1/push/session/notify-completion`
+### 4. Connect over WSS
 
-Have the proxy strip `/remodex` before forwarding so the relay still receives `/relay/...` and `/v1/push/...`.
+Use a TLS certificate trusted by both devices and valid for the hostname or IP in the URL. The following Nginx location belongs inside an existing HTTPS server block. The trailing slash in `proxy_pass` removes the `/remodex/` prefix for both WebSockets and signed HTTP lookups.
 
-If you point `REMODEX_RELAY` at your own self-hosted relay, managed push stays off unless you also set `REMODEX_PUSH_SERVICE_URL` on the bridge and explicitly enable push on the relay.
+```nginx
+location ^~ /remodex/ {
+    access_log off;
+    error_log /dev/null crit;
+    proxy_pass http://127.0.0.1:8941/;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Authorization $http_authorization;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_read_timeout 120s;
+    proxy_buffering off;
+    proxy_cache off;
+}
+```
+
+Validate the configuration with `nginx -t` before reloading Nginx. Keep session paths and authorization headers out of all proxy logs. Only enable `REMODEX_TRUST_PROXY` when the proxy overwrites client IP headers.
+
+Replace `relay.example.org` with your own host. In another terminal on the relay host, check that an anonymous request returns **401** and the authenticated request returns **200**. The second command reads the token from the file without putting it in curl's arguments.
+
+```sh
+url=https://relay.example.org/remodex/health
+curl -sS -o /dev/null -w '%{http_code}\n' "$url"
+sed -n 's/^REMODEX_RELAY_TOKEN=/Authorization: Bearer /p' "$HOME/.config/remodex-relay/relay.env" |
+  curl -sS -H @- -o /dev/null -w '%{http_code}\n' "$url"
+```
+
+### 5. Save on either device
+
+1. On the Mac, open **Remodex Ctrl → Connections → Self-hosted relay**. On a connected iPhone, open **Connections → Self-hosted relay** for the active Mac.
+2. Enter `wss://relay.example.org/remodex/relay` and paste the raw token without `Bearer`. Keep the token out of the URL. Tap **Save** on one device. The paired devices sync over the encrypted connection and store the token in Keychain.
+3. **Ready** means the Mac has connected to the relay. The current route appears separately in **Connections**. To verify it, switch the phone to cellular and reconnect. Look for **Self-hosted relay**. Rejoin the same Wi-Fi and leave the app in the foreground while idle to check **LAN Direct**.
+
+For a **401**, check that the proxy forwards `Authorization` and the saved value matches the server. For a **404**, check the prefix on both `/relay/` and `/v1/trusted/session/resolve`. To rotate the token, keep LAN or the original relay available, replace the value in the protected file, restart the relay and save the new value in either app. **Clear token** only clears the paired devices' copy.
 
 ## Commands
 
@@ -340,6 +371,8 @@ Start the local relay and bridge with `./run-local-remodex.sh`, or set `REMODEX_
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `REMODEX_RELAY` | configured by the local launcher, otherwise unset in source checkouts | Session base URL used for QR bootstrap, trusted-session resolve, and phone/Mac session routing |
+| `REMODEX_LAN_DIRECT` | enabled on macOS | Set to `false` when starting the bridge to disable Bonjour and direct LAN connections |
+| `REMODEX_RELAY_TOKEN` | unset | Server-side bearer token for HTTP and WebSocket requests. Configure the clients in Self-hosted relay |
 | `REMODEX_PUSH_SERVICE_URL` | disabled by default | Optional HTTP base URL for managed push registration/completion |
 | `REMODEX_CODEX_ENDPOINT` | — | Connect to an existing Codex WebSocket instead of spawning a local `codex app-server` |
 | `REMODEX_CODEX_ENDPOINT_INITIALIZE` | `false` | Perform the app-server handshake before connecting to the relay |
@@ -369,7 +402,7 @@ REMODEX_DESKTOP_AUTO_FOLLOW=true remodex up
 # Connect to a stock local Codex app-server WebSocket
 REMODEX_CODEX_ENDPOINT=ws://localhost:8080 REMODEX_CODEX_ENDPOINT_INITIALIZE=true remodex up
 
-# Use a custom self-hosted relay endpoint (`ws://` is unencrypted)
+# Override the primary pairing route for a local test
 REMODEX_RELAY="ws://localhost:9000/relay" remodex up
 
 # Enable managed push only if your self-hosted relay also exposes a configured APNs push service
@@ -390,7 +423,7 @@ On the relay/VPS side, keep push disabled until you actually want it. The HTTP p
 ## Pairing and Safety
 
 - Remodex is local-first: Codex, git operations, and workspace actions run on your Mac, while the iPhone acts as a paired remote control.
-- On iPhone, the most reliable self-host setup is a Tailscale-reachable relay. Plain LAN pairing over `ws://` on the same Wi-Fi can fail on some iOS devices because local-network routing from the app is not always reliable.
+- A relay token controls access to the relay. The paired device identity is still verified on every trusted reconnect, including direct LAN connections.
 - The pairing QR carries the connection URL, the session ID, and the bridge identity key used to bootstrap end-to-end encryption. After a successful first scan, the iPhone stores a trusted Mac record in Keychain and the bridge persists its trusted phone identity locally on the Mac.
 - On macOS, the bridge can keep running as a lightweight `launchd` service, so the phone can resolve the Mac's current live relay session and reconnect without scanning a new QR every time.
 - The QR is still the recovery path when trust changes, the bridge identity rotates, or the relay cannot resolve the current live session.
@@ -501,7 +534,9 @@ cd CodexMobile
 open CodexMobile.xcodeproj
 ```
 
-Build and run on a physical device or simulator with Xcode. The app uses SwiftUI and the current project target is iOS 18.6.
+Copy [PrivateOverrides.xcconfig.example](CodexMobile/BuildSupport/PrivateOverrides.xcconfig.example) to `CodexMobile/BuildSupport/PrivateOverrides.xcconfig` once. Set `REMODEX_IOS_TEAM` and `REMODEX_IOS_BUNDLE_ID` for your own signing identity. The widget uses the same team and adds `.RemodexWidget` to the bundle ID. For a local build without subscription checks or message metering, enable both lines in the template's local build section. Keep the override file private.
+
+Build the `CodexMobile` scheme for iPhone and the `RemodexMenuBar` scheme for Mac. The app uses SwiftUI and the current project target is iOS 18.6.
 
 ## Contributing
 
@@ -531,10 +566,10 @@ Phone-created threads appear through the shared local session catalog. Open a th
 Yes while the relevant client is following the thread. Both directions stream over the local IPC bus. Opening a thread establishes its subscription; phone activity does not need to change the active desktop view. Disk persistence is still the fallback while Codex is closed.
 
 **Can I self-host the relay?**
-Yes. That is the intended forking path. The transport and push-service code are in [`relay/`](relay/); point `REMODEX_RELAY` at the instance you run.
+Yes. Follow [Self-hosted relay and token](#self-hosted-relay-and-token) to add an authenticated route to a paired Mac.
 
 **Can I use Tailscale?**
-Yes. It is the recommended private-network option for self-hosting on iPhone. Run your relay somewhere reachable over Tailscale, set `REMODEX_RELAY` to that relay URL, pair once with QR, then let the app reconnect to the trusted Mac through the same relay.
+Yes. Both devices must be able to reach the relay on your private network. A token-protected relay still needs a trusted WSS certificate and goes in **Self-hosted relay** after pairing.
 
 **Is the transport layer safe for sensitive work?**
 It is much stronger than a plain text proxy: traffic can be protected in transit with TLS, application payloads are end-to-end encrypted after the secure handshake, and all Codex execution still happens on your Mac. The transport can still observe connection metadata and handshake control messages, so the tightest trust model is to run it yourself.

@@ -1154,3 +1154,41 @@ function base64ToBase64Url(value) {
     .replaceAll("/", "_")
     .replace(/=+$/g, "");
 }
+
+test("configured relay gates HTTP and both websocket roles before routing", async () => {
+  const relayToken = "test-only_+~./-==";
+  const authorization = "Bearer " + relayToken;
+  await withServer(async ({ port }) => {
+    const host = "127.0.0.1:" + port;
+    for (const path of ["/health", "/v1/trusted/session/resolve", "/relay/v1/pairing/code/resolve", "/v1/push/session/register-device"]) {
+      for (const headers of [{}, { authorization: "Bearer wrong" }, { authorization: "Basic " + relayToken }]) {
+        const response = await fetch("http://" + host + path + "?token=" + relayToken,
+          { method: path === "/health" ? "GET" : "POST", headers });
+        assert.equal(response.status, 401);
+        assert.equal(response.headers.get("www-authenticate"), "Bearer");
+        assert.equal((await response.json()).code, "relay_unauthorized");
+      }
+    }
+    const health = await fetch("http://" + host + "/health", { headers: { authorization } });
+    assert.equal(health.status, 200);
+    const resolve = await fetch("http://" + host + "/v1/trusted/session/resolve", {
+      method: "POST", headers: { authorization }, body: "{}",
+    });
+    assert.equal(resolve.status, 400);
+    const url = "ws://" + host + "/relay/token-test";
+    for (const role of ["mac", "iphone"]) {
+      for (const headers of [{}, { authorization: "Bearer wrong" }]) {
+        const ws = new WebSocket(url, { headers: { ...headers, "x-role": role } });
+        await assert.rejects(onceOpen(ws), /401/);
+      }
+      const ws = new WebSocket(url, { headers: { authorization, "x-role": role } });
+      await onceOpen(ws);
+    }
+  }, { relayToken });
+});
+
+test("invalid configured credentials never silently enable anonymous relay access", () => {
+  for (const relayToken of ["", "white space", "a\nb", "x".repeat(257)]) {
+    assert.throws(() => createRelayServer({ relayToken }), /Invalid REMODEX_RELAY_TOKEN/);
+  }
+});

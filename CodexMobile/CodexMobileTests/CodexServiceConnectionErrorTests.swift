@@ -11,6 +11,29 @@ import UIKit
 
 @MainActor
 final class CodexServiceConnectionErrorTests: XCTestCase {
+    func testEstablishedLANDropRetriesDirectBeforeBackingOffOnRepeatedLoss() {
+        let service = CodexService()
+        service.connectionRoute = .lan
+        service.isConnected = true
+        service.isInitialized = true
+        service.handleReceiveError(NWError.posix(.ECONNABORTED))
+
+        XCTAssertTrue(service.shouldAutoReconnectOnForeground)
+        XCTAssertNil(service.lastRouteFailure[.lan])
+
+        service.isConnected = true
+        service.isInitialized = true
+        service.handleReceiveError(NWError.posix(.ECONNRESET))
+        XCTAssertNotNil(service.lastRouteFailure[.lan])
+    }
+
+    func testIncompleteLANHandshakeStillBacksOff() {
+        let service = CodexService()
+        service.connectionRoute = .lan
+        service.handleReceiveError(NWError.posix(.ETIMEDOUT))
+        XCTAssertNotNil(service.lastRouteFailure[.lan])
+    }
+
     func testKeepMacAwakePreferenceDefaultsToDisabled() {
         let suiteName = "CodexServiceConnectionErrorTests.keepMacAwake.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -430,6 +453,43 @@ final class CodexServiceConnectionErrorTests: XCTestCase {
             service.lastErrorMessage,
             "The saved Mac session is temporarily unavailable. Remodex will keep retrying. If you restarted the bridge on your Mac, scan the new QR code."
         )
+    }
+
+    func testConnectionRowUsesLiveHostOnlyForConnectedMac() {
+        let service = CodexService()
+        let mac = CodexTrustedMacRecord(
+            macDeviceId: "mac-a", macIdentityPublicKey: "key", lastPairedAt: Date(),
+            relayURL: "ws://desktop.local:9000/relay"
+        )
+        service.relayMacDeviceId = mac.macDeviceId
+        service.connectedServerIdentity = "wss://relay.example:443/relay/private-session"
+        service.isConnected = true
+
+        let row = MyDevicesPresentation.rowModel(for: mac, codex: service, switchingDeviceId: nil)
+        XCTAssertEqual(row.relay?.host, "relay.example")
+        XCTAssertTrue(row.menuSubtitle.hasPrefix("Connected · Shared relay"))
+        XCTAssertFalse(row.menuSubtitle.contains("private-session"))
+
+        service.relayMacDeviceId = "mac-b"
+        XCTAssertEqual(service.relayEndpoint(for: mac)?.network, .lan)
+        service.relayMacDeviceId = mac.macDeviceId
+        service.isConnected = false
+        XCTAssertEqual(service.relayEndpoint(for: mac)?.host, "desktop.local")
+    }
+
+    func testSavedRelayDistinguishesMagicDNSFromSharedAddressSpace() {
+        let service = CodexService()
+        service.isConnected = false
+        var mac = CodexTrustedMacRecord(
+            macDeviceId: "mac", macIdentityPublicKey: "key", lastPairedAt: Date()
+        )
+        XCTAssertNil(service.relayEndpoint(for: mac))
+        mac.relayURL = "ws://mac.example.ts.net:9000/relay"
+        XCTAssertEqual(service.relayEndpoint(for: mac)?.network, .tailscale)
+        mac.relayURL = "ws://100.100.1.2:9000/relay"
+        XCTAssertEqual(service.relayEndpoint(for: mac)?.network, .privateNetwork)
+        mac.relayURL = "wss://fd-relay.example/relay"
+        XCTAssertEqual(service.relayEndpoint(for: mac)?.network, .remote)
     }
 
     func testLanAddressStillRequiresLocalNetworkAuthorization() {

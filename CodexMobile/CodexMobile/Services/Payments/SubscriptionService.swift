@@ -81,6 +81,7 @@ final class SubscriptionService {
     private static let freeSendCountDefaultsKey = "codex.subscription.freeSendCount"
     private static let freeSendLimit = 5
 
+    let subscriptionsEnabled: Bool
     private let defaults: UserDefaults
     @ObservationIgnored private let customerInfoUpdatesTaskStore = CustomerInfoUpdatesTaskStore()
     private var isBootstrapping = false
@@ -100,8 +101,13 @@ final class SubscriptionService {
     private(set) var isRestoring = false
     private(set) var lastErrorMessage: String?
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, subscriptionsEnabled: Bool = AppEnvironment.subscriptionsEnabled) {
         self.defaults = defaults
+        self.subscriptionsEnabled = subscriptionsEnabled
+        guard subscriptionsEnabled else {
+            bootstrapState = .ready
+            return
+        }
         restoreCachedStateIfAvailable()
         startCustomerInfoObserverIfConfigured()
     }
@@ -119,12 +125,12 @@ final class SubscriptionService {
     }
 
     var hasAppAccess: Bool {
-        hasProAccess || hasFreeSendAccess
+        !subscriptionsEnabled || hasProAccess || hasFreeSendAccess
     }
 
     // Counts a valid send attempt for free users even if the turn later fails.
     func consumeFreeSendAttemptIfNeeded() {
-        guard !hasProAccess, freeSendCount < Self.freeSendLimit else {
+        guard subscriptionsEnabled, !hasProAccess, hasFreeSendAccess else {
             return
         }
 
@@ -134,7 +140,7 @@ final class SubscriptionService {
 
     // Bootstraps subscription state once at launch or from the recovery retry action.
     func bootstrap() async {
-        guard !isBootstrapping else {
+        guard subscriptionsEnabled, !isBootstrapping else {
             return
         }
 
@@ -167,7 +173,7 @@ final class SubscriptionService {
 
     // Refreshes the current subscription state without re-entering the blocking bootstrap UI.
     func refreshCustomerInfoSilently() async {
-        guard !isBootstrapping, bootstrapState != .loading else {
+        guard subscriptionsEnabled, !isBootstrapping, bootstrapState != .loading else {
             return
         }
 

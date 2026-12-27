@@ -406,7 +406,7 @@ function applyAppServerMessageToConversationState({
         return null;
       }
       const conversation = ensureConversationInMap(conversations, threadId, { hostId, now });
-      const requestId = requestIdKey(message.params?.requestId || message.params?.request_id);
+      const requestId = requestIdKey(message.params?.requestId ?? message.params?.request_id);
       conversation.requests = conversation.requests.filter((request) => requestIdKey(request.id) !== requestId);
       conversation.updatedAt = now();
       return { threadId, changed: true };

@@ -6,11 +6,6 @@
 
 import Foundation
 
-private let minimumBridgePackageUpdateCommand = "npm install -g remodex@latest"
-private let forcedBridgeUpgradeFromVersion = "1.3.8"
-private let forcedBridgeUpgradeTargetVersion = "1.3.9"
-private let forcedBridgeUpgradeCommand = "npm install -g remodex@1.3.9"
-
 enum CodexGPTAccountStatus: String, Codable, Sendable {
     case unknown
     case unavailable
@@ -212,7 +207,7 @@ extension CodexService {
     static let legacyGPTLoginCallbackEnabled = true
 
     // Refreshes bridge-managed account + package metadata together for foreground/reconnect flows.
-    func refreshBridgeManagedState(allowAvailableBridgeUpdatePrompt: Bool = false) async {
+    func refreshBridgeManagedState() async {
         guard isConnected else {
             applyGPTAccountConnectionFallback()
             return
@@ -220,12 +215,8 @@ extension CodexService {
 
         do {
             let bridgeState = try await fetchBridgeManagedStatusSnapshot()
-            applyBridgePackageStatus(
-                from: bridgeState.payload,
-                allowMissingVersionPrompt: bridgeState.allowMissingVersionPrompt,
-                allowAvailableBridgeUpdatePrompt: allowAvailableBridgeUpdatePrompt
-            )
-            applyBridgeManagedAccountSnapshot(from: bridgeState.payload)
+            applyBridgePackageStatus(from: bridgeState)
+            applyBridgeManagedAccountSnapshot(from: bridgeState)
         } catch {
             handleBridgeManagedAccountRefreshFailure()
         }
@@ -240,25 +231,21 @@ extension CodexService {
 
         do {
             let bridgeState = try await fetchBridgeManagedStatusSnapshot()
-            applyBridgeManagedAccountSnapshot(from: bridgeState.payload)
+            applyBridgeManagedAccountSnapshot(from: bridgeState)
         } catch {
             handleBridgeManagedAccountRefreshFailure()
         }
     }
 
     // Refreshes only the bridge package version state so Remodex updates stay independent from GPT UX.
-    func refreshBridgeVersionState(allowAvailableBridgeUpdatePrompt: Bool = false) async {
+    func refreshBridgeVersionState() async {
         guard isConnected else {
             return
         }
 
         do {
             let bridgeState = try await fetchBridgeManagedStatusSnapshot()
-            applyBridgePackageStatus(
-                from: bridgeState.payload,
-                allowMissingVersionPrompt: bridgeState.allowMissingVersionPrompt,
-                allowAvailableBridgeUpdatePrompt: allowAvailableBridgeUpdatePrompt
-            )
+            applyBridgePackageStatus(from: bridgeState)
         } catch {
             // Keep the last-known bridge version info when the status read fails transiently.
         }
@@ -688,29 +675,20 @@ extension CodexService {
         syncPendingGPTLoginStateIfNeeded()
     }
 
-    private func fetchBridgeManagedStatusSnapshot() async throws -> (
-        payload: IncomingParamsObject,
-        allowMissingVersionPrompt: Bool
-    ) {
+    private func fetchBridgeManagedStatusSnapshot() async throws -> IncomingParamsObject {
         do {
-            let response = try await sendRequest(method: "account/status/read", params: nil)
-            guard let payload = response.result?.objectValue else {
-                throw CodexServiceError.invalidResponse("bridge account status response missing payload")
-            }
-            return (
-                payload: payload,
-                allowMissingVersionPrompt: true
-            )
+            return try await fetchBridgeStatusPayload(method: "account/status/read")
         } catch {
-            let response = try await sendRequest(method: "getAuthStatus", params: nil)
-            guard let payload = response.result?.objectValue else {
-                throw CodexServiceError.invalidResponse("bridge account status response missing payload")
-            }
-            return (
-                payload: payload,
-                allowMissingVersionPrompt: shouldTreatAsUnsupportedBridgeManagedAccountStatus(error)
-            )
+            return try await fetchBridgeStatusPayload(method: "getAuthStatus")
         }
+    }
+
+    private func fetchBridgeStatusPayload(method: String) async throws -> IncomingParamsObject {
+        let response = try await sendRequest(method: method, params: nil)
+        guard let payload = response.result?.objectValue else {
+            throw CodexServiceError.invalidResponse("bridge account status response missing payload")
+        }
+        return payload
     }
 
     // Applies the bridge-owned ChatGPT snapshot after a shared managed-status fetch.
@@ -725,12 +703,8 @@ extension CodexService {
         }
     }
 
-    // Applies bridge package versions and prompts independently from GPT account state.
-    private func applyBridgePackageStatus(
-        from payloadObject: IncomingParamsObject,
-        allowMissingVersionPrompt: Bool,
-        allowAvailableBridgeUpdatePrompt: Bool
-    ) {
+    // Settings displays package versions without interrupting a working connection.
+    private func applyBridgePackageStatus(from payloadObject: IncomingParamsObject) {
         let previousTransportMode = codexTransportMode
         codexTransportMode = decodeCodexTransportMode(
             from: firstStringValue(
@@ -751,13 +725,6 @@ extension CodexService {
             keys: ["bridgeLatestVersion", "bridge_latest_version", "bridgePublishedVersion", "bridge_published_version"]
         )
         applyBridgeHostMetadata(from: payloadObject)
-        evaluateRequiredBridgePackageVersion(
-            from: payloadObject,
-            allowMissingVersionPrompt: allowMissingVersionPrompt
-        )
-        if allowAvailableBridgeUpdatePrompt {
-            evaluateAvailableBridgePackageVersionPromptIfNeeded()
-        }
     }
 
     private func decodeCodexTransportMode(from rawValue: String?) -> CodexRuntimeTransportMode {
@@ -783,156 +750,6 @@ extension CodexService {
         if gptAccountSnapshot.status == .unknown {
             gptAccountSnapshot = disconnectedGPTAccountSnapshot()
         }
-    }
-
-    // Prompts for a bridge package upgrade once per session when bridge-managed status
-    // reports an older npm package or omits the version entirely.
-    private func evaluateRequiredBridgePackageVersion(
-        from payloadObject: IncomingParamsObject,
-        allowMissingVersionPrompt: Bool
-    ) {
-        guard !hasPresentedMinimumBridgePackageUpdatePrompt else {
-            return
-        }
-
-        let bridgeVersion = firstStringValue(
-            in: payloadObject,
-            keys: ["bridgeVersion", "bridge_version", "bridgePackageVersion", "bridge_package_version"]
-        )
-        let requiresUpgrade =
-            bridgePackageVersionIsOlderThanMinimum(bridgeVersion)
-            || (bridgeVersion == nil && allowMissingVersionPrompt)
-
-        guard requiresUpgrade else {
-            return
-        }
-
-        hasPresentedMinimumBridgePackageUpdatePrompt = true
-        bridgeUpdatePrompt = minimumBridgePackageUpdatePrompt(currentVersion: bridgeVersion)
-    }
-
-    // Only explicit versions can be compared here; missing versions are handled by the caller.
-    private func bridgePackageVersionIsOlderThanMinimum(_ bridgeVersion: String?) -> Bool {
-        guard let bridgeVersion = bridgeVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !bridgeVersion.isEmpty else {
-            return false
-        }
-
-        return bridgeVersion.compare(CodexService.minimumSupportedBridgePackageVersion, options: .numeric) == .orderedAscending
-    }
-
-    // Distinguishes "older bridge only exposes getAuthStatus" from transient read failures on a current bridge.
-    private func shouldTreatAsUnsupportedBridgeManagedAccountStatus(_ error: Error) -> Bool {
-        guard let serviceError = error as? CodexServiceError,
-              case .rpcError(let rpcError) = serviceError else {
-            return false
-        }
-
-        if rpcError.code == -32601 {
-            return true
-        }
-
-        let message = rpcError.message.lowercased()
-        let mentionsUnsupportedMethod = message.contains("method not found")
-            || message.contains("unknown method")
-            || message.contains("not implemented")
-            || message.contains("does not support")
-        let mentionsAccountStatusRoute = message.contains("account/status/read")
-            || message.contains("account status read")
-            || message.contains("auth status")
-
-        guard rpcError.code == -32600 || rpcError.code == -32602 || rpcError.code == -32000 else {
-            return mentionsUnsupportedMethod && mentionsAccountStatusRoute
-        }
-
-        return mentionsUnsupportedMethod && mentionsAccountStatusRoute
-    }
-
-    private func minimumBridgePackageUpdatePrompt(currentVersion: String?) -> CodexBridgeUpdatePrompt {
-        let message: String
-        if let currentVersion = currentVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !currentVersion.isEmpty {
-            message =
-                "This device bridge is running Remodex \(currentVersion), but this iPhone app requires Remodex \(CodexService.minimumSupportedBridgePackageVersion) or newer. Update the npm package on your device, then reconnect."
-        } else {
-            message =
-                "This device bridge is too old for this version of Remodex iPhone. Update the Remodex npm package on your device to \(CodexService.minimumSupportedBridgePackageVersion) or newer, then reconnect."
-        }
-
-        return CodexBridgeUpdatePrompt(
-            title: "Update Remodex on your device to reconnect",
-            message: message,
-            command: minimumBridgePackageUpdateCommand
-        )
-    }
-
-    // Surfaces a softer "npm update available" prompt without overriding stricter compatibility prompts.
-    private func evaluateAvailableBridgePackageVersionPromptIfNeeded() {
-        guard isAppInForeground else {
-            return
-        }
-
-        guard bridgeUpdatePrompt == nil else {
-            return
-        }
-
-        guard let installedVersion = normalizedBridgePackageVersion(bridgeInstalledVersion) else {
-            return
-        }
-
-        if installedVersion == forcedBridgeUpgradeFromVersion {
-            guard lastPresentedAvailableBridgePackageVersion != forcedBridgeUpgradeTargetVersion else {
-                return
-            }
-
-            lastPresentedAvailableBridgePackageVersion = forcedBridgeUpgradeTargetVersion
-            bridgeUpdatePrompt = forcedBridgePackageUpdatePrompt(currentVersion: installedVersion)
-            return
-        }
-
-        guard let latestVersion = normalizedBridgePackageVersion(latestBridgePackageVersion),
-              installedVersion.compare(latestVersion, options: .numeric) == .orderedAscending else {
-            return
-        }
-
-        guard lastPresentedAvailableBridgePackageVersion != latestVersion else {
-            return
-        }
-
-        lastPresentedAvailableBridgePackageVersion = latestVersion
-        bridgeUpdatePrompt = availableBridgePackageUpdatePrompt(
-            currentVersion: installedVersion,
-            latestVersion: latestVersion
-        )
-    }
-
-    // Keeps version comparisons and prompt copy on one normalized representation.
-    private func normalizedBridgePackageVersion(_ value: String?) -> String? {
-        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty else {
-            return nil
-        }
-
-        return trimmed
-    }
-
-    private func availableBridgePackageUpdatePrompt(
-        currentVersion: String,
-        latestVersion: String
-    ) -> CodexBridgeUpdatePrompt {
-        CodexBridgeUpdatePrompt(
-            title: "A newer Remodex update is available on your device",
-            message: "This device bridge is running Remodex \(currentVersion), and npm now has Remodex \(latestVersion). Update the package on your device when you're ready, then reconnect to start using the newer build.",
-            command: minimumBridgePackageUpdateCommand
-        )
-    }
-
-    private func forcedBridgePackageUpdatePrompt(currentVersion: String) -> CodexBridgeUpdatePrompt {
-        CodexBridgeUpdatePrompt(
-            title: "Update Remodex on your device to reconnect",
-            message: "This device bridge is running Remodex \(currentVersion). Update the Remodex CLI on your device to \(forcedBridgeUpgradeTargetVersion), then reconnect.",
-            command: forcedBridgeUpgradeCommand
-        )
     }
 
     // Opens the pending ChatGPT login URL on the bridge Mac instead of opening Safari on iPhone.

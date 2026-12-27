@@ -22,6 +22,7 @@ const {
   hasRelayConnectionGoneStale,
 } = require("./bridge-status");
 const { createCodexTransport } = require("./codex-transport");
+const { createMobileToolRequests, unsupportedServerRequestResponse } = require("./mobile-tool-requests");
 const { createOpenCodeRuntime } = require("./opencode-runtime");
 const { createRelayWatchdog } = require("./relay-watchdog");
 const {
@@ -54,6 +55,8 @@ const {
   resolveBridgeRelaySession,
 } = require("./secure-device-state");
 const { createBridgeSecureTransport } = require("./secure-transport");
+const { createPrivateRelay } = require("./private-relay");
+const { startLANServer } = require("./lan-direct");
 const { createRolloutLiveMirrorController } = require("./rollout-live-mirror");
 const {
   buildCompleteThreadReadParams,
@@ -852,6 +855,8 @@ function startBridge({
     startedAt: 0,
   };
   let activePhoneSummary = null;
+  let lanServer = null;
+  let privateRelay = null;
   const secureTransport = createBridgeSecureTransport({
     sessionId,
     relayUrl: relayBaseUrl,
@@ -860,6 +865,7 @@ function startBridge({
     onTrustedPhoneUpdate(nextDeviceState) {
       deviceState = nextDeviceState;
       sendRelayRegistrationUpdate(nextDeviceState);
+      privateRelay?.refreshRegistration();
     },
     onSecureSessionReady(session) {
       activityStore.resetSubscriber();
@@ -967,6 +973,12 @@ function startBridge({
     appPath: config.codexAppPath,
     logPrefix: "[remodex]",
   });
+  const mobileToolRequests = createMobileToolRequests({
+    sendToCodex: (response) => codex.send(JSON.stringify(response)),
+    sendToDesktop: (response, threadId, onFailure) =>
+      desktopIpcActionFollower?.submitMcpResponse(response, threadId, onFailure),
+    sendToPhone: (message) => queueApplicationMessageWithOpenCodeList(JSON.stringify(message), message),
+  });
   const openCodeRuntime = createOpenCodeRuntime({
     onNotification(message) {
       if (message.method === "thread/started" && message.params?.thread?.id) {
@@ -1065,6 +1077,9 @@ function startBridge({
 
   function prepareBridgeShutdown() {
     isShuttingDown = true;
+    privateRelay?.stop();
+    lanServer?.stop();
+    lanServer = null;
     bridgeWakeAssertion.stop();
     clearReconnectTimer();
     clearRelayWatchdog();
@@ -1121,7 +1136,7 @@ function startBridge({
     }
 
     lastConnectionStatus = status;
-    if (status !== "connected") {
+    if (status !== "connected" && (!activePhoneSummary || activePhoneSummary.transport === "relay")) {
       activePhoneSummary = null;
     }
     publishBridgeStatus({
@@ -1141,6 +1156,7 @@ function startBridge({
 
     if (closeCode === 4000 || closeCode === 4001) {
       logConnectionStatus("disconnected");
+      if (lanServer || privateRelay?.status().privateRelay) return;
       shutdown(codex, () => socket, prepareBridgeShutdown);
       return;
     }
@@ -1224,7 +1240,7 @@ function startBridge({
       if (socket === nextSocket) {
         socket = null;
       }
-      stopContextUsageWatcher();
+      if (!activePhoneSummary || activePhoneSummary.transport === "relay") stopContextUsageWatcher();
       // Relay reconnects are transport-only: keep local live observers running
       // so their output can enter secure replay and catch up on the next resume.
       scheduleRelayReconnect(code);
@@ -1245,6 +1261,30 @@ function startBridge({
     };
     onPairingSession?.(pairingSession);
     if (printPairingQr) printQR(pairingSession);
+    const handlers = {
+      onMessage(message, alternatePeer) {
+        return secureTransport.handleIncomingWireMessage(message, {
+          alternatePeer,
+          sendControlMessage: (control) => alternatePeer.send(JSON.stringify(control)),
+          onApplicationMessage: handleApplicationMessage,
+        });
+      },
+      onDisconnect(peer) {
+        if (!secureTransport.disconnectAlternatePeer(peer)) return;
+        activePhoneSummary = null;
+        publishRoutes();
+      },
+    };
+    if (config.lanDirectEnabled && process.platform === "darwin") {
+      lanServer = startLANServer({ publicKey: deviceState.macIdentityPublicKey, ...handlers });
+    }
+    if (process.platform === "darwin" && config.lanDirectEnabled !== undefined) {
+      privateRelay = createPrivateRelay({
+        ...handlers, sharedURL: relayBaseUrl, onChange: publishRoutes,
+        registrationHeaders: () => ({ "x-role": "mac", ...buildMacRegistrationHeaders(deviceState, null) }),
+      });
+      privateRelay.start();
+    }
     connectRelay();
   }
 
@@ -1273,6 +1313,11 @@ function startBridge({
     if (handleBridgeManagedCodexResponse(message, parsedMessage)) {
       return;
     }
+    const unsupported = unsupportedServerRequestResponse(parsedMessage);
+    if (unsupported) {
+      codex.send(JSON.stringify(unsupported));
+      return;
+    }
     updatePendingAuthLoginFromCodexMessage(message, parsedMessage);
     if (normalizeForwardedInitializeResponse(parsedMessage)) {
       message = JSON.stringify(parsedMessage);
@@ -1281,7 +1326,7 @@ function startBridge({
     desktopIpcLiveOwner?.observeOutbound(message, parsedMessage);
     observeAppServerActivity(parsedMessage);
     rememberThreadFromMessage("codex", message, parsedMessage);
-    queueApplicationMessageWithOpenCodeList(message, parsedMessage);
+    sendApplicationResponse(message, parsedMessage);
   });
 
   codex.onClose(() => {
@@ -1319,6 +1364,19 @@ function startBridge({
   function handleApplicationMessage(rawMessage) {
     rawMessage = normalizePhoneRuntimeRequest(rawMessage);
     const parsedMessage = parseBridgeMessage(rawMessage);
+    if (mobileToolRequests.handleResponse(parsedMessage)) return;
+    if (parsedMessage?.method === "desktop/privateRelay/sync") {
+      if (parsedMessage.id == null || !secureTransport.isSecureChannelReady()) return;
+      const response = { id: parsedMessage.id };
+      try {
+        if (!privateRelay) throw new Error("Unavailable");
+        response.result = privateRelay.sync(parsedMessage.params || {});
+      } catch {
+        response.error = { code: -32000, message: "Check the relay address, token and Mac Keychain access." };
+      }
+      secureTransport.sendEphemeralResponse(JSON.stringify(response));
+      return;
+    }
     // Register history/list response shaping before either runtime can reply.
     rememberForwardedRequestMethod(rawMessage);
     if (rejectDesktopHandoffMutation(parsedMessage)) return;
@@ -1577,7 +1635,10 @@ function startBridge({
 
   // Encrypts bridge-generated responses instead of letting the relay see plaintext.
   function sendApplicationResponse(rawMessage, parsedMessage = null) {
-    queueApplicationMessageWithOpenCodeList(rawMessage, parsedMessage);
+    const message = parsedMessage ?? parseBridgeMessage(rawMessage);
+    if (!mobileToolRequests.observe(message)) {
+      queueApplicationMessageWithOpenCodeList(rawMessage, message);
+    }
   }
 
   function queueApplicationMessageWithOpenCodeList(rawMessage, parsedMessage = null) {
@@ -2316,6 +2377,7 @@ function startBridge({
     }
 
     if (method === "initialized") {
+      mobileToolRequests.replayPending();
       return codexHandshakeState === "warm";
     }
 
@@ -2502,9 +2564,16 @@ function startBridge({
     bridgeManagedCodexRequestWaiters.clear();
   }
 
+  function publishRoutes() {
+    const status = bridgeStatusPublisher.latest();
+    if (status && !isShuttingDown) publishBridgeStatus(status);
+  }
+
   function publishBridgeStatus(status) {
     bridgeStatusPublisher.publish({
       ...status,
+      privateRelayReady: privateRelay?.status().privateRelayReady,
+      privateRelayAuthFailed: privateRelay?.status().privateRelayAuthFailed,
       activeDevice: activePhoneSummary,
       activePhone: activePhoneSummary,
     });
@@ -2528,12 +2597,18 @@ function startBridge({
       success: true,
       preferences: {
         keepMacAwake: config.keepMacAwakeEnabled !== false,
+        ...privateRelay?.status(),
       },
       applied: bridgeWakeAssertion.active,
     };
   }
 
   function updateBridgePreferences(preferences = {}) {
+    if (typeof preferences.privateRelay === "string") {
+      if (!privateRelay) throw new Error("Private relay settings are unavailable.");
+      const url = privateRelay.save(preferences.privateRelay);
+      return { success: true, preferences: { privateRelay: url } };
+    }
     const nextKeepMacAwakeEnabled = preferences.keepMacAwake !== false;
     config.keepMacAwakeEnabled = nextKeepMacAwakeEnabled;
     bridgeWakeAssertion.setEnabled?.(nextKeepMacAwakeEnabled);
@@ -2747,6 +2822,7 @@ function buildActivePhoneSummary(session, deviceState = null) {
 
   return {
     connected: true,
+    transport: session.transport,
     phoneFingerprint,
     deviceKind: normalizeNonEmptyString(deviceState?.lastSeenDeviceKind) || null,
     handshakeMode: normalizeNonEmptyString(session?.handshakeMode) || null,

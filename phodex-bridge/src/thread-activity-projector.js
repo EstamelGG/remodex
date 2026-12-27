@@ -4,6 +4,7 @@
 // Exports: createThreadActivityProjector, projectDesktopThreadActivity
 // Depends on: ./desktop-ipc-shared
 
+const { MCP_ELICITATION, isMcpToolApproval } = require("./mobile-tool-requests");
 const { normalizeToken, readString } = require("./desktop-ipc-shared");
 
 const APP_SERVER_SOURCE = "app-server";
@@ -22,7 +23,7 @@ const APPROVAL_METHODS = new Set([
 const USER_INPUT_METHODS = new Set([
   "item/tool/requestUserInput",
   "tool/requestUserInput",
-  "mcpServer/elicitation/request",
+  MCP_ELICITATION,
 ]);
 const REMOVAL_METHODS = new Set([
   "thread/archived",
@@ -92,7 +93,7 @@ function createAppServerState(threadId) {
 
 function reduceAppServerMessage(state, message) {
   const method = readString(message.method);
-  if (APPROVAL_METHODS.has(method)) {
+  if (isPendingApprovalRequest(message)) {
     return rememberRequest(state, state.approvalRequestIds, message);
   }
   if (USER_INPUT_METHODS.has(method)) {
@@ -538,11 +539,14 @@ function isActiveStatus(status) {
 }
 
 function isPendingApprovalRequest(request) {
-  return request?.completed !== true && APPROVAL_METHODS.has(readString(request?.method));
+  const method = readString(request?.method);
+  return request?.completed !== true && (APPROVAL_METHODS.has(method)
+    || (method === MCP_ELICITATION && isMcpToolApproval(request.params)));
 }
 
 function isPendingUserInputRequest(request) {
-  return request?.completed !== true && USER_INPUT_METHODS.has(readString(request?.method));
+  return request?.completed !== true && USER_INPUT_METHODS.has(readString(request?.method))
+    && !isPendingApprovalRequest(request);
 }
 
 function runtimeActiveFlags(status) {

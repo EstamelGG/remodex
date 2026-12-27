@@ -14,8 +14,8 @@ struct BridgeSnapshot: Codable, Equatable {
     let launchdLoaded: Bool
     let launchdPid: Int?
     let daemonConfig: BridgeDaemonConfig?
-    let bridgeStatus: BridgeRuntimeStatus?
-    let pairingSession: BridgePairingSession?
+    var bridgeStatus: BridgeRuntimeStatus?
+    var pairingSession: BridgePairingSession?
     let trustedDevice: BridgeTrustedDeviceSummary?
     let stdoutLogPath: String
     let stderrLogPath: String
@@ -34,6 +34,8 @@ struct BridgeRuntimeStatus: Codable, Equatable {
     let pid: Int?
     let lastError: String?
     let updatedAt: String?
+    var privateRelayAuthFailed: Bool? = nil
+    var privateRelayReady: Bool? = nil
     let activeDevice: BridgeActivePhoneSummary?
     let activePhone: BridgeActivePhoneSummary?
 }
@@ -61,6 +63,7 @@ struct BridgeTrustedDeviceSummary: Codable, Equatable {
 }
 
 struct BridgeActivePhoneSummary: Codable, Equatable {
+    var transport: String? = nil
     let connected: Bool
     let phoneFingerprint: String?
     let deviceKind: String?
@@ -163,6 +166,7 @@ extension BridgeSnapshot {
     }
 
     var statusHeadline: String {
+        if bridgeStatus?.activeDevice?.connected == true { return "Connected" }
         if let connectionStatus = bridgeStatus?.connectionStatus?.nonEmptyTrimmed {
             return connectionStatus.capitalized
         }

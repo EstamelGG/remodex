@@ -1,6 +1,9 @@
 // Shared public defaults for open-source builds.
 // Real private endpoints belong in the ignored PrivateOverrides.xcconfig file.
 
+REMODEX_IOS_TEAM = HR24WHR326
+REMODEX_IOS_BUNDLE_ID = com.emanueledipietro.Remodex
+
 PHODEX_CHATGPT_CALLBACK_SCHEME = phodex
 PHODEX_DEFAULT_RELAY_URL =
 REVENUECAT_PUBLIC_API_KEY = appl_CgHnEgWVRFbTKruYphXzpXeGwIb

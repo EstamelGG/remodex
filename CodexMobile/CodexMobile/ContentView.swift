@@ -120,7 +120,7 @@ struct ContentView: View {
             }
             // Only resume saved-pairing recovery after onboarding is done and the manual scanner is not in control.
             .task {
-                guard hasSeenOnboarding, !isShowingManualScanner else {
+                guard hasSeenOnboarding, !isShowingManualScanner, !isWakingSavedMacDisplay else {
                     debugSidebarLog("launch task skipped onboardingSeen=\(hasSeenOnboarding) manualScanner=\(isShowingManualScanner)")
                     return
                 }
@@ -190,6 +190,12 @@ struct ContentView: View {
 
     private var rootContentWithConnectionObservers: some View {
         rootContentWithNavigationObservers
+            .task {
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                    await checkPreferredRoute()
+                }
+            }
             .onChange(of: scenePhase) { _, phase in
                 debugSidebarLog("scenePhase changed phase=\(String(describing: phase))")
                 codex.setForegroundState(phase != .background)
@@ -207,6 +213,9 @@ struct ContentView: View {
 
                         await codex.probeForegroundConnectionIfNeeded()
                         await attemptSavedMacReconnectRecoveryIfNeeded()
+                        if codex.canUpgradeConnection {
+                            await checkPreferredRoute()
+                        }
                         await subscriptionRefresh
                         scheduleSidebarPrewarmIfNeeded()
                     }
@@ -961,6 +970,14 @@ struct ContentView: View {
         await performSavedMacDisplayWakeAttempt(cancelAutoReconnectBeforeWake: false)
     }
 
+    private func checkPreferredRoute() async {
+        // The periodic task can capture the inactive launch scene phase. Read live app state.
+        guard !Task.isCancelled, codex.isAppInForeground, codex.applicationStateProvider() == .active,
+              hasSeenOnboarding, !isShowingManualScanner, !isShowingManualPairingEntry,
+              !isWakingSavedMacDisplay else { return }
+        await viewModel.upgradeConnectionIfIdle(codex: codex)
+    }
+
     // Keeps foreground reconnect and the one-shot wake fallback in the same guarded path.
     private func attemptSavedMacReconnectRecoveryIfNeeded() async {
         guard scenePhase == .active,
@@ -970,7 +987,13 @@ struct ContentView: View {
             return
         }
 
-        await attemptAutomaticWakeSavedMacDisplayIfNeeded()
+        // Foreground changes (including the LAN permission sheet) must not create
+        // a competing wake socket while launch or a manual connection owns routing.
+        guard !viewModel.isAttemptingAutoReconnect, !viewModel.isAttemptingManualReconnect,
+              !viewModel.isSwitchingMac, !codex.isConnecting, !isWakingSavedMacDisplay else { return }
+        if !codex.shouldAutoReconnectOnForeground {
+            await attemptAutomaticWakeSavedMacDisplayIfNeeded()
+        }
         await viewModel.attemptAutoReconnectOnForegroundIfNeeded(codex: codex)
     }
 
@@ -997,11 +1020,15 @@ struct ContentView: View {
             if cancelAutoReconnectBeforeWake {
                 await viewModel.stopAutoReconnectForManualRetry(codex: codex)
             }
-            let handoffService = DesktopHandoffService(codex: codex)
-            try await handoffService.wakeDisplay()
-            if codex.isConnected {
-                codex.schedulePostConnectSyncPass(preferredThreadId: codex.activeThreadId)
+            if !codex.isConnected {
+                try await viewModel.connectWithAutoRecovery(
+                    codex: codex,
+                    performAutoRetry: false,
+                    serverURLProvider: { await viewModel.preferredReconnectURL(codex: codex) }
+                )
             }
+            guard codex.isConnected, !isShowingManualScanner, !isShowingManualPairingEntry else { return }
+            try await DesktopHandoffService(codex: codex).wakeDisplay()
         } catch {
             // Wake failures are expected when the Mac has already gone past display sleep,
             // so keep automatic reconnect alive instead of surfacing sticky composer errors.

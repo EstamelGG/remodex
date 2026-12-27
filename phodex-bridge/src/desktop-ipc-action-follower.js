@@ -8,6 +8,7 @@ const { createHash } = require("crypto");
 const fs = require("fs");
 const net = require("net");
 const { createThreadMutationQueue, runtimeSettingsPatch, hasOwn, normalizeThreadSettingsUpdate } = require("./codex-runtime-settings");
+const { MCP_ELICITATION, isMcpToolApproval } = require("./mobile-tool-requests");
 const { projectSemanticItem } = require("./thread-activity-projector");
 const { normalizeDesktopInputEntries, normalizeSandboxPolicyCompatibility } = require("./desktop-ipc-conversation-adapter");
 const { isDesktopRolloutOrigin } = require("./rollout-live-mirror");
@@ -104,6 +105,7 @@ const DESKTOP_OWNER_UNSUPPORTED_MUTATION_ERRORS = new Map([
   ["thread/approveGuardianDeniedAction", "Approve this retry in Codex Desktop."],
 ]);
 const ACTION_METHODS = new Set([
+  MCP_ELICITATION,
   "item/commandExecution/requestApproval",
   "item/fileChange/requestApproval",
   "item/fileRead/requestApproval",
@@ -111,6 +113,7 @@ const ACTION_METHODS = new Set([
   "item/tool/requestUserInput",
 ]);
 const REPLY_METHOD_BY_ACTION_METHOD = new Map([
+  [MCP_ELICITATION, "thread-follower-submit-mcp-server-elicitation-response"],
   ["item/commandExecution/requestApproval", "thread-follower-command-approval-decision"],
   ["item/fileChange/requestApproval", "thread-follower-file-approval-decision"],
   ["item/fileRead/requestApproval", "thread-follower-file-approval-decision"],
@@ -507,7 +510,7 @@ function createDesktopIpcActionFollower({
   function observeInbound(rawMessage, parsedMessage = null) {
     const message = parsedMessage ?? safeParseJSON(rawMessage);
     const responseRoute = desktopRouteForResponse(message);
-    if (responseRoute) {
+    if (responseRoute && responseRoute.method !== MCP_ELICITATION) {
       submitDesktopActionResponse(responseRoute, message);
       return true;
     }
@@ -2324,7 +2327,13 @@ function createDesktopIpcActionFollower({
     return requestId ? pendingRoutesByRequestId.get(requestId) || null : null;
   }
 
-  function submitDesktopActionResponse(route, responseMessage) {
+  function submitMcpResponse(response, threadId, onFailure) {
+    const route = desktopRouteForResponse(response);
+    if (route?.method !== MCP_ELICITATION || route.threadId !== threadId) return;
+    submitDesktopActionResponse(route, response, onFailure);
+  }
+
+  function submitDesktopActionResponse(route, responseMessage, onFailure) {
     const payload = desktopFollowerPayloadForResponse(route, responseMessage);
     if (!payload) {
       sendApplicationResponse(JSON.stringify({
@@ -2341,6 +2350,7 @@ function createDesktopIpcActionFollower({
       targetClientId: confirmedDesktopOwnerClientIdsByThreadId.get(route.threadId),
     })
       .then(() => {
+        if (pendingRoutesByRequestId.get(route.requestId) !== route) return;
         pendingRoutesByRequestId.delete(route.requestId);
         sendApplicationResponse(JSON.stringify(
           projectedResolvedNotification(route.threadId, route.desktopRequestId)
@@ -2351,6 +2361,7 @@ function createDesktopIpcActionFollower({
           confirmedDesktopOwnerClientIdsByThreadId.delete(route.threadId);
         }
         console.warn(`${logPrefix} desktop action reply failed for ${route.threadId}: ${error.message}`);
+        if (onFailure) return onFailure();
         sendApplicationResponse(JSON.stringify({
           id: responseMessage.id,
           error: {
@@ -2754,6 +2765,7 @@ function createDesktopIpcActionFollower({
 
   return {
     observeInbound,
+    submitMcpResponse,
     observeThreadListResponse,
     observeThreadMetadata,
     stopAll,
@@ -3138,6 +3150,19 @@ function desktopFollowerPayloadForResponse(route, responseMessage) {
     return null;
   }
 
+  if (route.method === MCP_ELICITATION) {
+    const response = responseMessage?.result;
+    if (!["accept", "decline", "cancel"].includes(response?.action)) return null;
+    return {
+      method,
+      params: {
+        conversationId: route.threadId,
+        requestId: route.desktopRequestId ?? route.requestId,
+        response,
+      },
+    };
+  }
+
   if (route.method === "item/permissions/requestApproval") {
     const result = responseMessage?.result;
     if (!result?.permissions || typeof result.permissions !== "object"
@@ -3292,6 +3317,8 @@ function projectPendingDesktopAction(threadId, request) {
   if (!requestId || !method) {
     return null;
   }
+
+  if (method === MCP_ELICITATION && !isMcpToolApproval(params)) return null;
 
   if (method === "item/tool/requestUserInput") {
     const questions = Array.isArray(params.questions) ? params.questions : [];

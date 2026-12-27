@@ -24,6 +24,7 @@
 		5B10CDE1A2B3C4D5E6F70001 /* StreamingMarkdownBlockSplitterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B10CDE1A2B3C4D5E6F70002 /* StreamingMarkdownBlockSplitterTests.swift */; };
 		5B10CDE1A2B3C4D5E6F70003 /* StreamingInlineMarkupAutoCloserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5B10CDE1A2B3C4D5E6F70004 /* StreamingInlineMarkupAutoCloserTests.swift */; };
 		5D0DB447AAE8F5B60D164223 /* BridgeMenuBarViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53C1E3E027CF4B98453962A0 /* BridgeMenuBarViews.swift */; };
+		9E023612398648CC8A51F459 /* RelayTokenCommand.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77BA9BEB2D80430BB0FE6C99 /* RelayTokenCommand.swift */; };
 		5EE40845EC2F84EEA27FE832 /* RemodexLockScreenWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF57E04239CF2765AF3B097B /* RemodexLockScreenWidget.swift */; };
 		62F6E3FF0E73AF87254BCE47 /* AppIntents.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 96AB07DF1EAF634D1B823574 /* AppIntents.framework */; };
 		653D2279D3E2FEE59237D854 /* BridgeControlModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9CD1EA13B728103A5654EEA /* BridgeControlModels.swift */; };
@@ -152,6 +153,7 @@
 		4D5C5F38BB3C121F29CA8A40 /* RemodexControlCenterWidget.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RemodexControlCenterWidget.swift; sourceTree = "<group>"; };
 		4EEB36EBEA2A475AC9B30B1F /* TurnTimelineReducerTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = TurnTimelineReducerTests.swift; sourceTree = "<group>"; };
 		53C1E3E027CF4B98453962A0 /* BridgeMenuBarViews.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = BridgeMenuBarViews.swift; sourceTree = "<group>"; };
+		77BA9BEB2D80430BB0FE6C99 /* RelayTokenCommand.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexMobile/Views/Shared/RelayTokenCommand.swift; sourceTree = SOURCE_ROOT; };
 		5B10CDE1A2B3C4D5E6F70002 /* StreamingMarkdownBlockSplitterTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = StreamingMarkdownBlockSplitterTests.swift; sourceTree = "<group>"; };
 		5B10CDE1A2B3C4D5E6F70004 /* StreamingInlineMarkupAutoCloserTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = StreamingInlineMarkupAutoCloserTests.swift; sourceTree = "<group>"; };
 		5CE9E263053F9B9545E78ECC /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS18.0.sdk/System/Library/Frameworks/WidgetKit.framework; sourceTree = DEVELOPER_DIR; };
@@ -436,6 +438,7 @@
 		C6F6B5CC789F6E8003AF0A88 /* SharedResources */ = {
 			isa = PBXGroup;
 			children = (
+				77BA9BEB2D80430BB0FE6C99 /* RelayTokenCommand.swift */,
 				A932BE773A84EFEA525DF684 /* Assets.xcassets */,
 			);
 			name = SharedResources;
@@ -688,6 +691,7 @@
 				536FE94CCA889CE20A57EC42 /* BridgeControlService.swift in Sources */,
 				1BF7B512D49503A3C3290F00 /* BridgeMenuBarStore.swift in Sources */,
 				5D0DB447AAE8F5B60D164223 /* BridgeMenuBarViews.swift in Sources */,
+				9E023612398648CC8A51F459 /* RelayTokenCommand.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -788,6 +792,7 @@
 /* Begin XCBuildConfiguration section */
 		3B2D3DD83907B1945F87BD57 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = 3B1A9C7D5E4F60718293A4B5 /* BuildSupport/Base.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
 				CLANG_ENABLE_OBJC_WEAK = NO;
@@ -795,7 +800,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 134;
-				DEVELOPMENT_TEAM = HR24WHR326;
+				DEVELOPMENT_TEAM = "$(REMODEX_IOS_TEAM)";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = RemodexWidget/Info.plist;
@@ -806,7 +811,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = 4.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.emanueledipietro.Remodex.RemodexWidget;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(REMODEX_IOS_BUNDLE_ID).RemodexWidget";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
@@ -862,6 +867,7 @@
 		};
 		76CDC79EBE13E11B723C86C0 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = 3B1A9C7D5E4F60718293A4B5 /* BuildSupport/Base.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
 				CLANG_ENABLE_OBJC_WEAK = NO;
@@ -869,7 +875,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 134;
-				DEVELOPMENT_TEAM = HR24WHR326;
+				DEVELOPMENT_TEAM = "$(REMODEX_IOS_TEAM)";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = RemodexWidget/Info.plist;
@@ -880,7 +886,7 @@
 					"@executable_path/../../Frameworks",
 				);
 				MARKETING_VERSION = 4.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.emanueledipietro.Remodex.RemodexWidget;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(REMODEX_IOS_BUNDLE_ID).RemodexWidget";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
@@ -1068,7 +1074,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 134;
-				DEVELOPMENT_TEAM = HR24WHR326;
+				DEVELOPMENT_TEAM = "$(REMODEX_IOS_TEAM)";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "BuildSupport/CodexMobile-Info.plist";
@@ -1087,7 +1093,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 4.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.emanueledipietro.Remodex;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(REMODEX_IOS_BUNDLE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -1115,7 +1121,7 @@
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 134;
-				DEVELOPMENT_TEAM = HR24WHR326;
+				DEVELOPMENT_TEAM = "$(REMODEX_IOS_TEAM)";
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = "BuildSupport/CodexMobile-Info.plist";
@@ -1134,7 +1140,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 4.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.emanueledipietro.Remodex;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(REMODEX_IOS_BUNDLE_ID)";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;

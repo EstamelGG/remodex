@@ -249,6 +249,81 @@ test(`bridge transfers a dormant Desktop-origin task after local resume succeeds
 });
 }
 
+function mcpApproval(id, threadId) {
+  return {
+    id,
+    method: "mcpServer/elicitation/request",
+    params: {
+      threadId, turnId: "turn-mcp", serverName: "demo", mode: "form",
+      _meta: {
+        codex_approval_kind: "mcp_tool_call", tool_name: "write_note",
+        tool_params: { text: "test" }, persist: ["session", "always"],
+      },
+      message: 'Allow the demo MCP server to run tool "write_note"?',
+      requestedSchema: { type: "object", properties: {} },
+    },
+  };
+}
+
+test("bridge relays consecutive MCP approvals and replays only unresolved prompts", async (t) => {
+  const relayServer = new WebSocket.Server({ port: 0 });
+  const messages = [];
+  const fakeCodex = createFakeCodexTransport();
+  let relaySocket;
+  let bridge;
+  t.after(() => {
+    bridge?.stop();
+    relaySocket?.close();
+    relayServer.close();
+  });
+  await new Promise((resolve) => relayServer.once("listening", resolve));
+  relayServer.on("connection", (socket) => {
+    relaySocket = socket;
+    socket.on("message", (data) => messages.push(JSON.parse(data.toString("utf8"))));
+  });
+  const { startBridge } = loadBridgeWithTestDoubles({ createCodexTransportImpl: () => fakeCodex });
+  bridge = startBridge({ printPairingQr: false, config: bridgeTestConfig(relayServer) });
+  await waitFor(() => relaySocket?.readyState === WebSocket.OPEN);
+
+  const threadId = "thread-mcp";
+  const promptIds = new Set();
+  for (const [id, decision] of [[0, "accept"], [1, "decline"], ["2", "acceptForSession"]]) {
+    fakeCodex.emitMessage(mcpApproval(id, threadId));
+    const prompt = await waitForMessage(messages, (m) =>
+      m.method === "item/mcpToolCall/requestApproval" && !promptIds.has(m.id));
+    promptIds.add(prompt.id);
+    assert.equal(prompt.params.threadId, threadId);
+    assert.match(prompt.params.reason, /write_note/);
+    assert.match(prompt.params.reason, /"text": "test"/);
+    relaySocket.send(JSON.stringify({ method: "initialized" }));
+    await waitFor(() => messages.filter((m) => m.id === prompt.id).length === 2);
+    const reply = JSON.stringify({ id: prompt.id, result: { decision } });
+    relaySocket.send(reply);
+    relaySocket.send(reply);
+    const response = await waitForMessage(fakeCodex.sent, (m) => m.id === id);
+    assert.deepEqual(response.result, {
+      action: decision === "acceptForSession" ? "cancel" : decision,
+      content: decision === "accept" ? {} : null,
+      _meta: null,
+    });
+    fakeCodex.emitMessage({ method: "serverRequest/resolved", params: { threadId, requestId: id } });
+    await waitForMessage(messages, (m) => m.method === "serverRequest/resolved" && m.params.requestId === prompt.id);
+    relaySocket.send(reply);
+  }
+  relaySocket.send(JSON.stringify({ method: "initialized" }));
+  relaySocket.send(JSON.stringify({ id: "barrier", method: "thread/read", params: { threadId } }));
+  await waitForMessage(messages, (m) => m.id === "barrier");
+  assert.equal(messages.filter((m) => promptIds.has(m.id)).length, 6);
+  assert.deepEqual(fakeCodex.sent.filter((m) => !m.method).map((m) => m.id), [0, 1, "2"]);
+
+  const form = mcpApproval(3, threadId);
+  form.params.requestedSchema.properties = { name: { type: "string" } };
+  fakeCodex.emitMessage(form);
+  fakeCodex.emitMessage({ id: 4, method: "item/tool/call", params: { threadId, tool: "missing" } });
+  assert.equal((await waitForMessage(fakeCodex.sent, (m) => m.id === 3)).result.action, "cancel");
+  assert.equal((await waitForMessage(fakeCodex.sent, (m) => m.id === 4)).result.success, false);
+});
+
 test("bridge forwards desktop IPC actions to the phone and routes replies back to Codex Desktop", async (t) => {
   const { tempDir, socketPath: ipcSocketPath } = createIpcTestSocket("remodex-bridge-ipc-");
   const relayServer = new WebSocket.Server({ port: 0 });
@@ -284,7 +359,8 @@ test("bridge forwards desktop IPC actions to the phone and routes replies back t
           result: { clientId: "desktop-test" },
         });
       }
-      if (frame.method === "thread-follower-submit-user-input") {
+      if (frame.method === "thread-follower-submit-user-input"
+        || frame.method === "thread-follower-submit-mcp-server-elicitation-response") {
         writeFrame(socket, {
           type: "response",
           requestId: frame.requestId,
@@ -361,7 +437,7 @@ test("bridge forwards desktop IPC actions to the phone and routes replies back t
       change: {
         type: "snapshot",
         conversationState: {
-          requests: [{
+          requests: [mcpApproval(0, "thread-ipc"), {
             id: 36,
             method: "item/tool/requestUserInput",
             params: {
@@ -412,6 +488,27 @@ test("bridge forwards desktop IPC actions to the phone and routes replies back t
       && message.params?.requestId === 36
   );
   assert.equal(resolvedMessage.params.threadId, "thread-ipc");
+
+  fakeCodex.emitMessage(mcpApproval(0, "thread-local"));
+  const approvalFor = (threadId) => waitForMessage(relayMessages,
+    (m) => m.method === "item/mcpToolCall/requestApproval" && m.params.threadId === threadId);
+  const desktop = await approvalFor("thread-ipc");
+  const local = await approvalFor("thread-local");
+  assert.notEqual(desktop.id, local.id);
+  assert.equal(desktop.params.remodexActionSource, "desktop-ipc-action-follower");
+  relaySocket.send(JSON.stringify({ id: local.id, result: { decision: "decline" } }));
+  relaySocket.send(JSON.stringify({ id: desktop.id, result: { decision: "accept" } }));
+  const localReply = await waitForMessage(fakeCodex.sent, (m) => m.id === 0);
+  assert.equal(localReply.result.action, "decline");
+  const mcpReply = await waitForMessage(ipcFrames,
+    (frame) => frame.method === "thread-follower-submit-mcp-server-elicitation-response");
+  assert.deepEqual(mcpReply.params, {
+    conversationId: "thread-ipc", requestId: 0,
+    response: { action: "accept", content: {}, _meta: null },
+  });
+  await waitForMessage(relayMessages, (m) => m.method === "serverRequest/resolved"
+    && m.params.requestId === desktop.id);
+  assert.equal(fakeCodex.sent.filter((m) => m.id === 0).length, 1);
 });
 
 test("bridge recovers desktop IPC state when the first live update is patch-only", async (t) => {
@@ -2153,6 +2250,20 @@ function loadBridgeWithTestDoubles({
     }
     if (parent?.filename === bridgePath && request === "./secure-transport") {
       return { createBridgeSecureTransport: createPlaintextSecureTransport };
+    }
+    // Keep the plaintext test bridge on its loopback fixture, even on a paired Mac.
+    if (parent?.filename === bridgePath && request === "./lan-direct") {
+      return { startLANServer: () => null };
+    }
+    if (parent?.filename === bridgePath && request === "./private-relay") {
+      return {
+        createPrivateRelay: () => ({
+          start() {},
+          stop() {},
+          refreshRegistration() {},
+          status: () => ({ privateRelayReady: false }),
+        }),
+      };
     }
     if (parent?.filename === bridgePath && request === "./secure-device-state") {
       return createSecureDeviceStateDouble();

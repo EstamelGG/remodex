@@ -10,6 +10,7 @@ const {
   createCipheriv,
   createDecipheriv,
   createHash,
+  createHmac,
   createPrivateKey,
   createPublicKey,
   diffieHellman,
@@ -558,6 +559,13 @@ test("same-session relay replays keep live notifications untagged", () => {
     return true;
   });
 
+  // Ephemeral credentials are encrypted for this socket, never replayed on rebind.
+  const sensitive = JSON.stringify({ id: "settings", result: { token: "test-only-token" } });
+  assert.equal(secureTransport.sendEphemeralResponse(sensitive), true);
+  const wire = liveWireMessages.shift();
+  assert.equal(wire.includes("test-only-token"), false);
+  assert.deepEqual(decryptEnvelope(JSON.parse(wire), macToPhoneKey), { payloadText: sensitive });
+
   secureTransport.queueOutboundApplicationMessage(
     JSON.stringify({ method: "turn/started", params: { threadId: "thread-live" } }),
     () => false
@@ -938,6 +946,56 @@ test("resume replay resets overlapping sequence numbers from a previous bridge e
   assert.equal(outboundPayload.payloadText, JSON.stringify({ id: "initialize", result: { ok: true } }));
 });
 
+test("QR direct pairing and trusted reconnects switch only after authentication", () => {
+  const phoneIdentity = createOkpKeyPair("ed25519");
+  const macIdentity = createOkpKeyPair("ed25519");
+  const routes = [];
+  const secureTransport = createTestBridgeSecureTransport({
+    sessionId: "qr-room",
+    relayUrl: "wss://shared.example/relay",
+    deviceState: {
+      macDeviceId: "mac", macIdentityPublicKey: macIdentity.publicKey,
+      macIdentityPrivateKey: macIdentity.privateKey, trustedPhones: {},
+    },
+    onSecureSessionReady: ({ transport }) => routes.push(transport),
+  });
+  const handshake = (alternatePeer, sessionId, handshakeMode = HANDSHAKE_MODE_TRUSTED_RECONNECT) =>
+    finishHandshake({
+      secureTransport, macDeviceId: "mac", phoneDeviceId: "phone", macIdentity, phoneIdentity,
+      phoneEphemeral: createOkpKeyPair("x25519"), sessionId, alternatePeer,
+      handshakeMode, lastAppliedBridgeOutboundSeq: 0,
+    });
+  const writes = [];
+  const direct = { send: () => writes.push("lan") };
+  const secondary = { privateRoom: "separate-room", send: () => writes.push("private") };
+  const proof = createHmac("sha256", "qr-room")
+    .update("remodex-lan-pair-v1|" + phoneIdentity.publicKey).digest("base64");
+  handshake(direct, proof, HANDSHAKE_MODE_QR_BOOTSTRAP);
+  secureTransport.bindLiveSendWireMessage(() => writes.push("shared"));
+  secureTransport.queueOutboundApplicationMessage("{}");
+  assert.equal(writes.at(-1), "lan");
+  const rejects = [];
+  for (const peer of [secondary, {}]) {
+    secureTransport.handleIncomingWireMessage(JSON.stringify({
+      kind: "clientHello", handshakeMode: HANDSHAKE_MODE_QR_BOOTSTRAP,
+      protocolVersion: SECURE_PROTOCOL_VERSION, sessionId: peer.privateRoom || "qr-room",
+      phoneIdentityPublicKey: phoneIdentity.publicKey,
+    }), { alternatePeer: peer, sendControlMessage: (message) => rejects.push(message.kind) });
+  }
+  assert.deepEqual(rejects, ["secureError", "secureError"]);
+  assert.equal(secureTransport.isSecureChannelReady(), true);
+  handshake(secondary, secondary.privateRoom);
+  assert.equal(secureTransport.disconnectAlternatePeer(direct), false);
+  secureTransport.queueOutboundApplicationMessage("{}");
+  assert.equal(writes.at(-1), "private");
+  assert.equal(secureTransport.disconnectAlternatePeer(secondary), true);
+  handshake(null, "qr-room");
+  secureTransport.queueOutboundApplicationMessage("{}");
+  assert.equal(writes.at(-1), "shared");
+  handshake(direct, "lan:mac");
+  assert.deepEqual(routes, ["lan", "private", "relay", "lan"]);
+});
+
 function finishHandshake({
   secureTransport,
   sessionId,
@@ -948,6 +1006,7 @@ function finishHandshake({
   phoneEphemeral,
   handshakeMode,
   lastAppliedBridgeOutboundSeq,
+  alternatePeer,
   skipResumeState = false,
   beforeAuth,
   expectedAuthError,
@@ -968,6 +1027,7 @@ function finishHandshake({
       clientNonce: clientNonce.toString("base64"),
     }),
     {
+      alternatePeer,
       sendControlMessage(message) {
         controlMessages.push(message);
       },
@@ -1023,6 +1083,7 @@ function finishHandshake({
       phoneSignature: phoneSignature.toString("base64"),
     }),
     {
+      alternatePeer,
       sendControlMessage(message) {
         controlMessages.push(message);
       },
@@ -1051,6 +1112,7 @@ function finishHandshake({
         bridgeReplayEpoch: serverHello.bridgeReplayEpoch,
       }),
       {
+        alternatePeer,
         sendControlMessage(message) {
           controlMessages.push(message);
         },

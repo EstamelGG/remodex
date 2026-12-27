@@ -637,7 +637,7 @@ test("conversation adapter tracks requests and resolved notifications", () => {
     now,
     shouldOwnThread: (threadId) => owned.has(threadId),
     message: {
-      id: "request-1",
+      id: 0,
       method: "item/tool/requestUserInput",
       params: {
         threadId: "thread-adapter",
@@ -658,7 +658,7 @@ test("conversation adapter tracks requests and resolved notifications", () => {
       method: "serverRequest/resolved",
       params: {
         threadId: "thread-adapter",
-        requestId: "request-1",
+        requestId: 0,
       },
     },
   });

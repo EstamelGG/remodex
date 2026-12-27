@@ -56,6 +56,7 @@
 	<string>Remodex needs microphone access to record voice notes for ChatGPT transcription.</string>
 	<key>NSBonjourServices</key>
 	<array>
+		<string>_remodex._tcp</string>
 		<string>_remodex-permission._tcp</string>
 	</array>
 	<key>NSPhotoLibraryUsageDescription</key>

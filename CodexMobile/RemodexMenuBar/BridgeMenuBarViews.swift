@@ -10,6 +10,8 @@ import SwiftUI
 
 struct BridgeMenuBarContentView: View {
     @ObservedObject var store: BridgeMenuBarStore
+    @State private var privateDraft = ""
+    @State private var tokenDraft = ""
     @State private var relayDraft = ""
     @Environment(\.colorScheme) private var colorScheme
 
@@ -34,7 +36,17 @@ struct BridgeMenuBarContentView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .task {
             relayDraft = store.relayOverride
+            store.refreshRoutes()
+            privateDraft = store.privateRelay
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(2))
+                store.refreshRoutes()
+            }
         }
+        .onChange(of: store.privateRelay) { old, new in
+            if old == privateDraft && tokenDraft.isEmpty { privateDraft = new }
+        }
+        .onDisappear { tokenDraft = "" }
         .onChange(of: store.relayOverride) { _, newValue in
             relayDraft = newValue
         }
@@ -54,8 +66,12 @@ struct BridgeMenuBarContentView: View {
 
             HStack(spacing: 8) {
                 metricChip("Installed", store.snapshot?.currentVersion ?? store.cliAvailability.versionLabel ?? "—")
-                metricChip("Latest", store.updateState.latestVersion ?? (store.isCLIAvailable ? "…" : "—"))
-                metricChip("Relay", store.snapshot?.relayKindLabel ?? (store.isCLIAvailable ? "…" : "—"))
+                if store.usesLocalBridge {
+                    metricChip("Build", "Local")
+                } else {
+                    metricChip("Latest", store.updateState.latestVersion ?? (store.isCLIAvailable ? "…" : "—"))
+                }
+                metricChip("Route", routeLabel)
             }
         }
         .padding(12)
@@ -83,7 +99,7 @@ struct BridgeMenuBarContentView: View {
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 10) {
                 GridRow {
                     statusTile("Daemon", store.snapshot?.launchdLoaded == true ? "Loaded" : "Stopped")
-                    statusTile("Connection", store.snapshot?.bridgeStatus?.connectionStatus ?? "unknown")
+                    statusTile("Shared relay", store.runtime?.connectionStatus ?? "unknown")
                 }
                 GridRow {
                     statusTile("PID", pidLabel)
@@ -92,7 +108,7 @@ struct BridgeMenuBarContentView: View {
             }
 
             if let relay = store.snapshot?.effectiveRelayURL, !relay.isEmpty {
-                LabelValueRow(label: "Relay URL", value: relay)
+                LabelValueRow(label: "Shared", value: URL(string: relay)?.host ?? "Configured")
             } else {
                 LabelValueRow(label: "Relay URL", value: "Not configured yet")
             }
@@ -106,9 +122,79 @@ struct BridgeMenuBarContentView: View {
 
     // MARK: - Relay
 
+    private var routeLabel: String {
+        guard let device = store.runtime?.activeDevice, device.connected else { return "Idle" }
+        switch device.transport {
+        case "lan": return "LAN Direct"
+        case "private": return "Self-hosted"
+        default: return "Shared"
+        }
+    }
+
+    private var relayStatus: String {
+        if store.privateRelay.isEmpty { return "Off" }
+        if store.runtime?.privateRelayAuthFailed == true { return "Check token" }
+        return store.runtime?.privateRelayReady == true ? "Ready" : "Unavailable"
+    }
+
     private var relaySection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("Relay Override")
+            sectionTitle("Connections")
+            Text("LAN Direct → Self-hosted relay → Shared relay")
+                .font(.system(size: 12, weight: .medium))
+            HStack {
+                Text("Self-hosted relay")
+                Spacer()
+                Text(relayStatus)
+                    .foregroundStyle(.secondary)
+            }
+            .font(.caption)
+            TextField("wss://host/relay", text: $privateDraft)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { saveRelay() }
+            SecureField(store.hasRelayToken && privateDraft == store.privateRelay
+                        ? "Token saved • Enter to replace" : "Relay token", text: $tokenDraft)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { saveRelay() }
+            if !store.relayError.isEmpty {
+                Text(store.relayError).font(.caption).foregroundStyle(.red)
+            }
+            HStack(spacing: 6) {
+                CompactActionButton("Save", style: .primary) { saveRelay() }
+                if store.hasRelayToken && privateDraft == store.privateRelay {
+                    CompactActionButton("Clear token", style: .secondary) { saveRelay(clearToken: true) }
+                }
+                CompactActionButton("Remove", style: .secondary) {
+                    privateDraft = ""
+                    saveRelay(clearToken: true)
+                }.disabled(store.privateRelay.isEmpty)
+            }
+            Text("Changes sync when your paired phone connects. Remodex returns to the preferred route between tasks.")
+                .font(.caption).foregroundStyle(.secondary)
+            RelayTokenCommand()
+            DisclosureGroup("Shared relay override") { sharedRelaySection }
+                .font(.caption)
+        }
+        .disabled(store.savingRelay)
+        .padding(12)
+        .background(cardFill, in: cardShape)
+        .overlay(cardBorder)
+    }
+
+    private func saveRelay(clearToken: Bool = false) {
+        let address = privateDraft
+        let token = clearToken ? "" : (tokenDraft.isEmpty ? nil : tokenDraft)
+        Task {
+            await store.savePrivateRelay(address, token: token)
+            if store.relayError.isEmpty {
+                tokenDraft = ""
+                privateDraft = store.privateRelay
+            }
+        }
+    }
+
+    private var sharedRelaySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
 
             Text("Optional. Leave empty to use whatever `remodex` resolves from your shell or saved daemon config.")
                 .font(.system(size: 11, weight: .regular))
@@ -213,8 +299,8 @@ struct BridgeMenuBarContentView: View {
                         .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                     VStack(alignment: .leading, spacing: 6) {
-                        LabelValueRow(label: "Session", value: payload.sessionId)
-                        LabelValueRow(label: "Device", value: payload.macDeviceId)
+                        Text("Scan in Remodex on your phone to pair this Mac.")
+                            .font(.caption).foregroundStyle(.secondary)
                         LabelValueRow(label: "Expires", value: payload.expiryDate.formatted(date: .omitted, time: .shortened))
                     }
                 }
@@ -344,6 +430,7 @@ struct BridgeMenuBarContentView: View {
         if !store.isCLIAvailable { return cliStatusTint }
         if store.updateState.isUpdateAvailable { return .orange }
 
+        if store.runtime?.activeDevice?.connected == true { return .green }
         let status = store.snapshot?.bridgeStatus?.connectionStatus?.lowercased()
         if status == "connected" { return .green }
         if status == "connecting" || status == "starting" { return .yellow }
@@ -453,7 +540,7 @@ struct BridgeMenuBarLabel: View {
                     .fill(.orange)
                     .frame(width: 7, height: 7)
                     .offset(x: 4, y: -2)
-            } else if snapshot?.bridgeStatus?.connectionStatus?.lowercased() == "connected" {
+            } else if snapshot?.bridgeStatus?.activeDevice?.connected == true || snapshot?.bridgeStatus?.connectionStatus?.lowercased() == "connected" {
                 Circle()
                     .fill(.green)
                     .frame(width: 7, height: 7)

@@ -66,8 +66,17 @@ struct CodexSecureControlWaiter {
 
 enum CodexWebSocketTransport {
     case network(NWConnection)
-    case manualTCP(NWConnection)
+    case manualTCP(NWConnection, Data)
     case urlSession(URLSession, URLSessionWebSocketTask)
+
+    func cancel() {
+        switch self {
+        case .network(let connection), .manualTCP(let connection, _):
+            connection.cancel()
+        case .urlSession(let session, _):
+            session.invalidateAndCancel()
+        }
+    }
 }
 
 final class CodexURLSessionWebSocketDelegate: NSObject, URLSessionWebSocketDelegate, URLSessionTaskDelegate {
@@ -422,8 +431,6 @@ struct AssistantRevertStateCacheEntry {
 @MainActor
 @Observable
 final class CodexService {
-    static let minimumSupportedBridgePackageVersion = "4.0.0"
-
     // --- Public state ---------------------------------------------------------
 
     var threads: [CodexThread] = [] {
@@ -600,9 +607,6 @@ final class CodexService {
     var bridgeUpdatePrompt: CodexBridgeUpdatePrompt?
     var hasPresentedServiceTierBridgeUpdatePrompt = false
     var hasPresentedThreadForkBridgeUpdatePrompt = false
-    var hasPresentedMinimumBridgePackageUpdatePrompt = false
-    // Remembers the latest optional npm update we already surfaced so foreground refreshes stay non-spammy.
-    var lastPresentedAvailableBridgePackageVersion: String?
     // Mirrors the sidebar ready-dot with a tappable in-app banner when another chat finishes.
     var threadCompletionBanner: CodexThreadCompletionBanner?
     // Transient, admitted completions for Live Activities; never restored from history.
@@ -752,6 +756,14 @@ final class CodexService {
     var gptAccountLoginSyncTask: Task<Void, Never>?
     var postConnectSyncToken: UUID?
     var connectedServerIdentity: String?
+    var connectedMacDeviceId: String?
+    @ObservationIgnored var lanDiscovery: MacLANDiscovery?
+    var connectionRoute: MacConnectionRoute = .shared
+    var privateRelayReady = false
+    var privateRelayAuthFailed = false
+    @ObservationIgnored var privateRelaySyncID: UUID?
+    @ObservationIgnored var lastRouteFailure: [MacConnectionRoute: Date] = [:]
+    @ObservationIgnored var lastLANDisconnect: Date?
     // Tracks whether the bridge is proxying a real Codex endpoint or a spawned local app-server.
     var codexTransportMode: CodexRuntimeTransportMode = .unknown
     var bridgeHostPlatform: CodexBridgeHostPlatform {
@@ -1222,6 +1234,13 @@ final class CodexService {
         let normalizedDeviceId = deviceId?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .codexNilIfEmpty
+        if normalizedDeviceId != normalizedCurrentTrustedMacDeviceId {
+            lastRouteFailure.removeAll()
+            lastLANDisconnect = nil
+            privateRelayReady = false
+            privateRelayAuthFailed = false
+            privateRelaySyncID = nil
+        }
         currentTrustedMacDeviceId = normalizedDeviceId
         if let normalizedDeviceId {
             SecureStore.writeString(normalizedDeviceId, for: CodexSecureKeys.currentTrustedMacDeviceId)

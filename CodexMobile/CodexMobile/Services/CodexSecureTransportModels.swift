@@ -52,6 +52,10 @@ struct CodexTrustedMacRecord: Codable, Sendable {
     let macIdentityPublicKey: String
     let lastPairedAt: Date
     var relayURL: String? = nil
+    var privateRelayURL: String? = nil
+    // Stored only in the Keychain-backed trusted Mac registry.
+    var privateRelayToken: String? = nil
+    var privateRelayRevision: String? = nil
     var displayName: String? = nil
     var lastResolvedSessionId: String? = nil
     var lastResolvedAt: Date? = nil

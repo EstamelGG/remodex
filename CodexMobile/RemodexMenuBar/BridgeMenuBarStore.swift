@@ -31,6 +31,36 @@ final class BridgeMenuBarStore: ObservableObject {
     @Published var updateState = BridgePackageUpdateState.empty
     @Published var cliAvailability: BridgeCLIAvailability = .checking
     @Published var relayOverride: String
+    @Published private(set) var privateRelay = ""
+    @Published private(set) var hasRelayToken = false
+    @Published private(set) var savingRelay = false
+    @Published private(set) var runtime: BridgeRuntimeStatus?
+    @Published private(set) var relayError = ""
+    var usesLocalBridge: Bool { service.usesLocalBridge }
+
+    func refreshRoutes() {
+        let (address, status, pairing, hasToken) = service.readRoutes()
+        if hasToken != hasRelayToken { hasRelayToken = hasToken }
+        if snapshot?.pairingSession != pairing { snapshot?.pairingSession = pairing }
+        if address != privateRelay { privateRelay = address }
+        if status != runtime {
+            runtime = status
+            snapshot?.bridgeStatus = status
+        }
+    }
+
+    func savePrivateRelay(_ value: String, token: String?) async {
+        guard !savingRelay else { return }
+        savingRelay = true
+        defer { savingRelay = false }
+        do {
+            try await service.savePrivateRelay(value, token: token)
+            relayError = ""
+            refreshRoutes()
+        } catch {
+            relayError = error.localizedDescription
+        }
+    }
     @Published var isRefreshing = false
     @Published var isPerformingAction = false
     @Published var transientMessage = ""
@@ -218,6 +248,7 @@ final class BridgeMenuBarStore: ObservableObject {
     }
 
     private func resolveUpdateState(installedVersion: String) async -> BridgePackageUpdateState {
+        guard !usesLocalBridge else { return .empty }
         let latestVersionResult = await service.fetchLatestPackageVersion()
         switch latestVersionResult {
         case .success(let latestVersion):

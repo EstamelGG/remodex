@@ -1,6 +1,6 @@
 # Relay
 
-This folder contains the public relay and push-service code used by Remodex pairing and trusted reconnect.
+This folder contains the relay and optional push service for Remodex pairing and trusted reconnect. See [Self-hosted relay and token](../README.md#self-hosted-relay-and-token) for setup and verification.
 
 The point of keeping this code in the repo is transparency: anyone forking Remodex can inspect the transport boundary, verify the encrypted-session flow, and run a compatible relay of their own. What should stay private is the actual deployed endpoint and any production credentials.
 
@@ -108,21 +108,23 @@ The trusted-session resolve endpoint is intended for mobile clients that have al
 
 Push is disabled by default. Enable it only when you are ready to wire APNs and the bridge-side `REMODEX_PUSH_SERVICE_URL`, for example with `REMODEX_ENABLE_PUSH_SERVICE=true`.
 
-## Deploy Notes
+## Relay configuration
 
-- Keep the real relay base URL in private config such as `REMODEX_RELAY`, not in committed source.
+- Set `REMODEX_RELAY_TOKEN` on the relay to require `Authorization: Bearer <token>` on every HTTP request, including `/health`, and WebSocket upgrade. Missing or invalid credentials return HTTP 401. The token is separate from device pairing.
+- For a paired Mac, save the WSS URL and raw token under **Self-hosted relay** on either device. The primary QR route uses `REMODEX_RELAY` and does not send this credential.
 - Keep APNs credentials in private env vars or protected files (`REMODEX_APNS_*`).
 - Leave `REMODEX_TRUST_PROXY` unset for direct/self-hosted installs. Set it to `true` only when a trusted reverse proxy is forwarding requests to this relay.
 - When `REMODEX_TRUST_PROXY=true`, configure the proxy to send sanitized client IP headers (`X-Real-Ip` and/or appended `X-Forwarded-For`) instead of passing client-supplied values through unchanged.
-- If you expose the relay under a shared-domain prefix such as `/remodex`, have the proxy strip that prefix before forwarding so the Node server still receives `/relay/...` and `/v1/push/...`.
-- The public repo should document the protocol and code, not your real deployed hostname or deploy defaults.
+- If you use a prefix such as `/remodex`, strip it before forwarding so the server receives `/relay/...`, `/v1/trusted/session/resolve` and `/health`. Disable logging of session paths and credentials.
 
-## Usage
+## Loopback smoke check
+
+For a local check without authentication, leave `REMODEX_RELAY_TOKEN` unset and bind explicitly to loopback. Keep this instance off reverse proxies. The standalone server refuses a non-loopback bind without a token.
 
 ```sh
 cd relay
-npm install
-npm start
+npm ci --omit=dev --ignore-scripts
+RELAY_BIND_HOST=127.0.0.1 npm start
 ```
 
 `server.js` exports `createRelayServer()`, and `relay.js` exports the lower-level `setupRelay(wss)` transport primitive if you want to embed the relay in your own server.

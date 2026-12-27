@@ -8,6 +8,7 @@ const {
   createCipheriv,
   createDecipheriv,
   createHash,
+  createHmac,
   createPrivateKey,
   createPublicKey,
   diffieHellman,
@@ -34,7 +35,7 @@ const MAX_BRIDGE_OUTBOUND_MESSAGES = 500;
 const MAX_BRIDGE_OUTBOUND_BYTES = 10 * 1024 * 1024;
 
 function createBridgeSecureTransport({
-  sessionId,
+  sessionId: relaySessionId,
   relayUrl,
   deviceState,
   displayName = "",
@@ -44,7 +45,9 @@ function createBridgeSecureTransport({
 }) {
   let currentDeviceState = deviceState;
   const bridgeDisplayName = normalizeNonEmptyString(displayName);
-  let pendingHandshake = null;
+  // Discovery is unauthenticated. A candidate must not replace another socket's handshake.
+  const pendingHandshakes = new WeakMap();
+  const relayPeer = {};
   let activeSession = null;
   let liveSendWireMessage = null;
   // Tracks the highest bridge seq the phone has definitely acked, so replay
@@ -64,7 +67,7 @@ function createBridgeSecureTransport({
     return {
       v: PAIRING_QR_VERSION,
       relay: relayUrl,
-      sessionId,
+      sessionId: relaySessionId,
       macDeviceId: currentDeviceState.macDeviceId,
       macIdentityPublicKey: currentDeviceState.macIdentityPublicKey,
       expiresAt: currentPairingExpiresAt,
@@ -72,7 +75,7 @@ function createBridgeSecureTransport({
     };
   }
 
-  function handleIncomingWireMessage(rawMessage, { sendControlMessage, onApplicationMessage }) {
+  function handleIncomingWireMessage(rawMessage, { sendControlMessage, onApplicationMessage, alternatePeer = null }) {
     const parsed = safeParseJSON(rawMessage);
     if (!parsed || typeof parsed !== "object") {
       return false;
@@ -90,12 +93,17 @@ function createBridgeSecureTransport({
       return false;
     }
 
+    if ((kind === "encryptedEnvelope" || kind === "resumeState")
+      && (activeSession?.alternatePeer ?? null) !== alternatePeer) {
+      return false;
+    }
+
     switch (kind) {
     case "clientHello":
-      handleClientHello(parsed, sendControlMessage);
+      handleClientHello(parsed, sendControlMessage, alternatePeer);
       return true;
     case "clientAuth":
-      handleClientAuth(parsed, sendControlMessage);
+      handleClientAuth(parsed, sendControlMessage, alternatePeer);
       return true;
     case "resumeState":
       handleResumeState(parsed);
@@ -136,7 +144,7 @@ function createBridgeSecureTransport({
     return Boolean(activeSession?.isResumed);
   }
 
-  function handleClientHello(message, sendControlMessage) {
+  function handleClientHello(message, sendControlMessage, alternatePeer) {
     const protocolVersion = Number(message.protocolVersion);
     const incomingSessionId = normalizeNonEmptyString(message.sessionId);
     const handshakeMode = normalizeNonEmptyString(message.handshakeMode);
@@ -145,6 +153,22 @@ function createBridgeSecureTransport({
     const phoneEphemeralPublicKey = normalizeNonEmptyString(message.phoneEphemeralPublicKey);
     const clientNonceBase64 = normalizeNonEmptyString(message.clientNonce);
 
+    // Never put the relay room credential on a LAN socket. For a new pairing,
+    // bind proof of QR possession to the signing key that must finish the handshake.
+    // Trusted reconnects already verify the pinned phone key and need no QR.
+    let sessionId = relaySessionId;
+    if (alternatePeer?.privateRoom) {
+      if (handshakeMode !== HANDSHAKE_MODE_TRUSTED_RECONNECT) {
+        sendControlMessage(createSecureError({ code: "phone_not_trusted", message: "Pair with the Mac first." }));
+        return;
+      }
+      sessionId = alternatePeer.privateRoom;
+    } else if (alternatePeer) {
+      if (!relaySessionId || !phoneIdentityPublicKey) return;
+      sessionId = handshakeMode === HANDSHAKE_MODE_QR_BOOTSTRAP
+        ? createHmac("sha256", relaySessionId).update("remodex-lan-pair-v1|" + phoneIdentityPublicKey).digest("base64")
+        : "lan:" + currentDeviceState.macDeviceId;
+    }
     if (protocolVersion !== SECURE_PROTOCOL_VERSION || incomingSessionId !== sessionId) {
       sendControlMessage(createSecureError({
         code: "update_required",
@@ -233,14 +257,14 @@ function createBridgeSecureTransport({
       transcriptBytes
     );
     debugSecureLog(
-      `serverHello mode=${handshakeMode} session=${shortId(sessionId)} keyEpoch=${keyEpoch} `
+      `serverHello mode=${handshakeMode} keyEpoch=${keyEpoch} `
       + `mac=${shortId(currentDeviceState.macDeviceId)} phone=${shortId(phoneDeviceId)} `
       + `macKey=${shortFingerprint(currentDeviceState.macIdentityPublicKey)} `
       + `phoneKey=${shortFingerprint(phoneIdentityPublicKey)} `
       + `transcript=${transcriptDigest(transcriptBytes)}`
     );
 
-    pendingHandshake = {
+    const pendingHandshake = {
       sessionId,
       handshakeMode,
       keyEpoch,
@@ -253,6 +277,7 @@ function createBridgeSecureTransport({
       expiresAtForTranscript,
     };
 
+    pendingHandshakes.set(alternatePeer ?? relayPeer, pendingHandshake);
     sendControlMessage({
       kind: "serverHello",
       protocolVersion: SECURE_PROTOCOL_VERSION,
@@ -271,8 +296,11 @@ function createBridgeSecureTransport({
     });
   }
 
-  function handleClientAuth(message, sendControlMessage) {
-    if (!pendingHandshake) {
+  function handleClientAuth(message, sendControlMessage, alternatePeer) {
+    const peer = alternatePeer ?? relayPeer;
+    const pendingHandshake = pendingHandshakes.get(peer);
+    pendingHandshakes.delete(peer);
+    if (!pendingHandshake || pendingHandshake.keyEpoch !== nextKeyEpoch) {
       sendControlMessage(createSecureError({
         code: "unexpected_client_auth",
         message: "The bridge did not have a pending secure handshake to finalize.",
@@ -290,7 +318,6 @@ function createBridgeSecureTransport({
       || keyEpoch !== pendingHandshake.keyEpoch
       || !phoneSignature
     ) {
-      pendingHandshake = null;
       sendControlMessage(createSecureError({
         code: "invalid_client_auth",
         message: "The secure client authentication payload was invalid.",
@@ -300,7 +327,6 @@ function createBridgeSecureTransport({
 
     if (pendingHandshake.handshakeMode === HANDSHAKE_MODE_QR_BOOTSTRAP
       && Date.now() >= pendingHandshake.expiresAtForTranscript) {
-      pendingHandshake = null;
       sendControlMessage(createSecureError({
         code: "pairing_expired",
         message: "The pairing QR code has expired. Generate a new QR code from the bridge.",
@@ -318,7 +344,6 @@ function createBridgeSecureTransport({
       phoneSignature
     );
     if (!phoneVerified) {
-      pendingHandshake = null;
       sendControlMessage(createSecureError({
         code: "invalid_phone_signature",
         message: "The iPhone secure signature could not be verified.",
@@ -348,7 +373,6 @@ function createBridgeSecureTransport({
         }),
       });
     } catch {
-      pendingHandshake = null;
       sendControlMessage(createSecureError({
         code: "invalid_phone_ephemeral_key",
         message: "The iPhone secure key could not be used. Try connecting again.",
@@ -364,7 +388,9 @@ function createBridgeSecureTransport({
       String(pendingHandshake.keyEpoch),
     ].join("|");
 
+    const previousPeer = activeSession?.alternatePeer;
     activeSession = {
+      alternatePeer,
       sessionId: pendingHandshake.sessionId,
       keyEpoch: pendingHandshake.keyEpoch,
       phoneDeviceId: pendingHandshake.phoneDeviceId,
@@ -374,7 +400,7 @@ function createBridgeSecureTransport({
       lastInboundCounter: -1,
       nextOutboundCounter: 0,
       isResumed: false,
-      sendWireMessage: liveSendWireMessage,
+      sendWireMessage: alternatePeer?.send ?? liveSendWireMessage,
       firstOutboundSeq: nextBridgeOutboundSeq,
     };
 
@@ -407,15 +433,17 @@ function createBridgeSecureTransport({
     }
 
     const completedHandshakeMode = pendingHandshake.handshakeMode;
-    pendingHandshake = null;
+    alternatePeer?.authenticated?.();
+    if (previousPeer && previousPeer !== alternatePeer) previousPeer.close?.();
     onSecureSessionReady?.({
+      transport: alternatePeer?.privateRoom ? "private" : alternatePeer ? "lan" : "relay",
       phoneDeviceId: activeSession.phoneDeviceId,
       handshakeMode: completedHandshakeMode,
       keyEpoch: activeSession.keyEpoch,
     });
     sendControlMessage({
       kind: "secureReady",
-      sessionId,
+      sessionId: activeSession.sessionId,
       keyEpoch: activeSession.keyEpoch,
       macDeviceId: currentDeviceState.macDeviceId,
     });
@@ -428,7 +456,7 @@ function createBridgeSecureTransport({
 
     const incomingSessionId = normalizeNonEmptyString(message.sessionId);
     const keyEpoch = Number(message.keyEpoch);
-    if (incomingSessionId !== sessionId || keyEpoch !== activeSession.keyEpoch) {
+    if (incomingSessionId !== activeSession.sessionId || keyEpoch !== activeSession.keyEpoch) {
       return;
     }
 
@@ -492,7 +520,7 @@ function createBridgeSecureTransport({
     const sender = normalizeNonEmptyString(message.sender);
     const counter = Number(message.counter);
     if (
-      incomingSessionId !== sessionId
+      incomingSessionId !== activeSession.sessionId
       || keyEpoch !== activeSession.keyEpoch
       || sender !== SECURE_SENDER_IPHONE
       || !Number.isInteger(counter)
@@ -531,7 +559,7 @@ function createBridgeSecureTransport({
 
   function bindLiveSendWireMessage(sendWireMessage) {
     liveSendWireMessage = sendWireMessage;
-    if (activeSession) {
+    if (activeSession && !activeSession.alternatePeer) {
       activeSession.sendWireMessage = sendWireMessage;
       replayBufferedOutboundMessages();
     }
@@ -578,7 +606,7 @@ function createBridgeSecureTransport({
       activeSession.macToPhoneKey,
       SECURE_SENDER_MAC,
       activeSession.nextOutboundCounter,
-      sessionId,
+      activeSession.sessionId,
       activeSession.keyEpoch
     );
     activeSession.nextOutboundCounter += 1;
@@ -674,7 +702,7 @@ function createBridgeSecureTransport({
       activeSession.macToPhoneKey,
       SECURE_SENDER_MAC,
       activeSession.nextOutboundCounter,
-      sessionId,
+      activeSession.sessionId,
       activeSession.keyEpoch
     );
     activeSession.nextOutboundCounter += 1;
@@ -704,7 +732,7 @@ function createBridgeSecureTransport({
       activeSession.macToPhoneKey,
       SECURE_SENDER_MAC,
       activeSession.nextOutboundCounter,
-      sessionId,
+      activeSession.sessionId,
       activeSession.keyEpoch
     );
     activeSession.nextOutboundCounter += 1;
@@ -730,7 +758,7 @@ function createBridgeSecureTransport({
       activeSession.macToPhoneKey,
       SECURE_SENDER_MAC,
       activeSession.nextOutboundCounter,
-      sessionId,
+      activeSession.sessionId,
       activeSession.keyEpoch
     );
     activeSession.nextOutboundCounter += 1;
@@ -778,6 +806,17 @@ function createBridgeSecureTransport({
     PAIRING_QR_VERSION,
     SECURE_PROTOCOL_VERSION,
     bindLiveSendWireMessage,
+    // A settings response containing a credential belongs only to the requester.
+    // It must never enter the replay buffer or advance the replay cursor.
+    sendEphemeralResponse(payloadText) {
+      return sendBufferedEntry({ payloadText }, activeSession?.sendWireMessage);
+    },
+    disconnectAlternatePeer(peer) {
+      pendingHandshakes.delete(peer);
+      if (activeSession?.alternatePeer !== peer) return false;
+      activeSession = null;
+      return true;
+    },
     createPairingPayload,
     handleIncomingWireMessage,
     isSecureChannelReady,

@@ -363,6 +363,9 @@ async function updateBridgePreferences(params, options = {}) {
     );
   }
 
+  if (typeof params?.privateRelay === "string") {
+    return options.updateBridgePreferences({ privateRelay: params.privateRelay });
+  }
   if (!params || typeof params !== "object" || typeof params.keepMacAwake !== "boolean") {
     throw desktopError(
       "invalid_bridge_preferences",

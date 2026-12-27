@@ -120,131 +120,34 @@ final class CodexGPTAccountTests: XCTestCase {
         XCTAssertFalse(service.gptVoiceRequiresLogin)
     }
 
-    func testRefreshBridgeVersionStatePresentsOptionalBridgeUpdateWhenLatestIsNewer() async {
-        let service = makeService()
-        service.isConnected = true
+    func testRefreshBridgeVersionStateRecordsVersionsWithoutPrompting() async {
+        for version in ["4.0.0", "3.2.0", "1.3.8", nil] {
+            let service = makeService()
+            service.isConnected = true
+            service.requestTransportOverride = { method, params in
+                XCTAssertEqual(method, "account/status/read")
+                XCTAssertNil(params)
+                var payload: [String: JSONValue] = ["bridgeLatestVersion": .string("4.0.1")]
+                if let version {
+                    payload["bridgeVersion"] = .string(version)
+                }
+                return RPCMessage(
+                    id: .string(UUID().uuidString),
+                    result: .object(payload),
+                    includeJSONRPC: false
+                )
+            }
 
-        service.requestTransportOverride = { method, params in
-            XCTAssertEqual(method, "account/status/read")
-            XCTAssertNil(params)
-            return RPCMessage(
-                id: .string(UUID().uuidString),
-                result: .object([
-                    "status": .string("authenticated"),
-                    "authMethod": .string("chatgpt"),
-                    "loginInFlight": .bool(false),
-                    "needsReauth": .bool(false),
-                    "tokenReady": .bool(true),
-                    "bridgeVersion": .string("4.0.0"),
-                    "bridgeLatestVersion": .string("4.0.1"),
-                ]),
-                includeJSONRPC: false
-            )
+            await service.refreshBridgeVersionState()
+
+            XCTAssertEqual(service.bridgeInstalledVersion, version)
+            XCTAssertEqual(service.latestBridgePackageVersion, "4.0.1")
+            XCTAssertNil(service.bridgeUpdatePrompt)
+            XCTAssertEqual(service.gptAccountSnapshot.status, .unknown)
         }
-
-        await service.refreshBridgeVersionState(allowAvailableBridgeUpdatePrompt: true)
-
-        XCTAssertEqual(service.bridgeInstalledVersion, "4.0.0")
-        XCTAssertEqual(service.latestBridgePackageVersion, "4.0.1")
-        XCTAssertEqual(
-            service.bridgeUpdatePrompt?.title,
-            "A newer Remodex update is available on your Mac"
-        )
-        XCTAssertEqual(service.bridgeUpdatePrompt?.command, "npm install -g remodex@latest")
-        XCTAssertEqual(service.gptAccountSnapshot.status, .unknown)
     }
 
-    func testRefreshBridgeVersionStateRequiresBridgeFourForAppFour() async {
-        let service = makeService()
-        service.isConnected = true
-
-        service.requestTransportOverride = { method, params in
-            XCTAssertEqual(method, "account/status/read")
-            XCTAssertNil(params)
-            return RPCMessage(
-                id: .string(UUID().uuidString),
-                result: .object([
-                    "status": .string("authenticated"),
-                    "authMethod": .string("chatgpt"),
-                    "loginInFlight": .bool(false),
-                    "needsReauth": .bool(false),
-                    "tokenReady": .bool(true),
-                    "bridgeVersion": .string("3.2.0"),
-                    "bridgeLatestVersion": .string("3.2.0"),
-                ]),
-                includeJSONRPC: false
-            )
-        }
-
-        await service.refreshBridgeVersionState()
-
-        XCTAssertEqual(
-            service.bridgeUpdatePrompt?.message,
-            "This device bridge is running Remodex 3.2.0, but this iPhone app requires Remodex 4.0.0 or newer. Update the npm package on your device, then reconnect."
-        )
-        XCTAssertEqual(service.bridgeUpdatePrompt?.command, "npm install -g remodex@latest")
-    }
-
-    func testRefreshBridgeVersionStateDoesNotPresentOptionalBridgeUpdateWithoutForegroundFlag() async {
-        let service = makeService()
-        service.isConnected = true
-
-        service.requestTransportOverride = { method, params in
-            XCTAssertEqual(method, "account/status/read")
-            XCTAssertNil(params)
-            return RPCMessage(
-                id: .string(UUID().uuidString),
-                result: .object([
-                    "status": .string("authenticated"),
-                    "authMethod": .string("chatgpt"),
-                    "loginInFlight": .bool(false),
-                    "needsReauth": .bool(false),
-                    "tokenReady": .bool(true),
-                    "bridgeVersion": .string("4.0.0"),
-                    "bridgeLatestVersion": .string("4.0.1"),
-                ]),
-                includeJSONRPC: false
-            )
-        }
-
-        await service.refreshBridgeVersionState()
-
-        XCTAssertNil(service.bridgeUpdatePrompt)
-    }
-
-    func testRefreshBridgeVersionStateDoesNotRepeatOptionalBridgeUpdateForSameLatestVersion() async {
-        let service = makeService()
-        service.isConnected = true
-
-        service.requestTransportOverride = { method, params in
-            XCTAssertEqual(method, "account/status/read")
-            XCTAssertNil(params)
-            return RPCMessage(
-                id: .string(UUID().uuidString),
-                result: .object([
-                    "status": .string("authenticated"),
-                    "authMethod": .string("chatgpt"),
-                    "loginInFlight": .bool(false),
-                    "needsReauth": .bool(false),
-                    "tokenReady": .bool(true),
-                    "bridgeVersion": .string("4.0.0"),
-                    "bridgeLatestVersion": .string("4.0.1"),
-                ]),
-                includeJSONRPC: false
-            )
-        }
-
-        await service.refreshBridgeVersionState(allowAvailableBridgeUpdatePrompt: true)
-        let firstPrompt = service.bridgeUpdatePrompt
-
-        service.bridgeUpdatePrompt = nil
-        await service.refreshBridgeVersionState(allowAvailableBridgeUpdatePrompt: true)
-
-        XCTAssertNotNil(firstPrompt)
-        XCTAssertNil(service.bridgeUpdatePrompt)
-    }
-
-    func testForegroundReturnRefreshesBridgeVersionAndPresentsOptionalUpdatePrompt() async {
+    func testForegroundReturnRefreshesBridgeVersionWithoutPrompting() async {
         let service = makeService()
         service.isConnected = true
         service.isInitialized = true
@@ -274,10 +177,7 @@ final class CodexGPTAccountTests: XCTestCase {
 
         XCTAssertEqual(service.bridgeInstalledVersion, "4.0.0")
         XCTAssertEqual(service.latestBridgePackageVersion, "4.0.1")
-        XCTAssertEqual(
-            service.bridgeUpdatePrompt?.title,
-            "A newer Remodex update is available on your Mac"
-        )
+        XCTAssertNil(service.bridgeUpdatePrompt)
     }
 
     func testStartOrResumeGPTLoginUsesChatGPTVariantAndCachesPendingURL() async throws {

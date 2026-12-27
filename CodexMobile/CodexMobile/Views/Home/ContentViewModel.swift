@@ -23,6 +23,7 @@ final class ContentViewModel {
     private(set) var switchingMacDeviceId: String?
     private(set) var macSwitchNotice: String?
     private var shouldCancelManualReconnect = false
+    @ObservationIgnored private var isCheckingPreferredRoute = false
     private let macSwitchInterruptTimeoutNanoseconds: UInt64 = 1_500_000_000
     // Test hooks keep reconnect verification fast without changing production retry behavior.
     @ObservationIgnored var reconnectAttemptLimitOverride: Int?
@@ -344,11 +345,67 @@ extension ContentViewModel {
             return
         }
 
-        try await codex.connect(
-            serverURL: serverURL,
-            token: "",
-            role: "iphone"
-        )
+        let target = codex.normalizedRelayMacDeviceId
+        let initialScan = codex.shouldForceQRBootstrapOnNextHandshake
+        var attempted = Set<MacConnectionRoute>()
+        var address = serverURL
+        if initialScan, let key = codex.normalizedRelayMacIdentityPublicKey,
+           let local = try await codex.discoverLocalMac(publicKey: key) {
+            address = local
+        }
+        while true {
+            try Task.checkCancellation()
+            guard target == codex.normalizedRelayMacDeviceId else { throw CancellationError() }
+            let route = codex.route(for: address)
+            #if DEBUG
+            if AppEnvironment.verboseDiagnosticsEnabled { print("[ROUTE] Connecting via \(route.rawValue)") }
+            #endif
+            guard attempted.insert(route).inserted else { throw CodexServiceError.disconnected }
+            do {
+                try await codex.connect(serverURL: address, token: "", role: "iphone", route: route)
+                return
+            } catch {
+                guard route != .shared, !(error is CancellationError), !Task.isCancelled, target == codex.normalizedRelayMacDeviceId,
+                      !codex.isConnected else { throw error }
+                codex.lastRouteFailure[route] = Date()
+                codex.lastErrorMessage = nil
+                if initialScan {
+                    address = serverURL
+                } else if let fallback = await preferredReconnectURL(codex: codex) {
+                    address = fallback
+                } else {
+                    throw error
+                }
+            }
+        }
+    }
+
+    // Never switch a running turn, approval or manual connection flow just to improve the route.
+    func upgradeConnectionIfIdle(codex: CodexService) async {
+        guard !isCheckingPreferredRoute, !isRunningAutoReconnect, !isRunningManualReconnect, !isSwitchingMac,
+              codex.isConnected, codex.isInitialized,
+              let device = codex.normalizedCurrentTrustedMacDeviceId else { return }
+        isCheckingPreferredRoute = true
+        defer { isCheckingPreferredRoute = false }
+        await codex.refreshPrivateRelay()
+        #if DEBUG
+        if AppEnvironment.verboseDiagnosticsEnabled {
+            print("[ROUTE] Current \(codex.connectionRoute.rawValue) running=\(codex.hasAnyRunningTurn) approvals=\(codex.pendingApprovals.count) pending=\(codex.pendingRequests.count) syncing=\(codex.isBootstrappingConnectionSync) idle=\(codex.canUpgradeConnection)")
+        }
+        #endif
+        guard codex.canUpgradeConnection, let mac = codex.trustedMacRecord(for: device),
+              let url = try? await codex.preferredAlternative(for: mac, above: codex.connectionRoute),
+              !Task.isCancelled, codex.canUpgradeConnection, !isRunningAutoReconnect,
+              !isRunningManualReconnect, !isSwitchingMac, device == codex.normalizedRelayMacDeviceId else { return }
+        isRunningAutoReconnect = true
+        defer { isRunningAutoReconnect = false }
+        do {
+            try await connect(codex: codex, serverURL: url)
+        } catch {
+            guard !(error is CancellationError), !Task.isCancelled, !codex.isConnected,
+                  !isRunningManualReconnect, !isSwitchingMac else { return }
+            codex.shouldAutoReconnectOnForeground = true
+        }
     }
 
     // Re-resolves the reconnect target on every retry so bridge restarts cannot pin
@@ -531,6 +588,21 @@ extension ContentViewModel {
         }
 
         do {
+            if connectOverride == nil, codex.trustedSessionResolverOverride == nil,
+               !codex.isConnected, !codex.shouldForceQRBootstrapOnNextHandshake,
+               targetMacDeviceId == codex.normalizedCurrentTrustedMacDeviceId,
+               let base = trustedMac.relayURL, let room = trustedMac.lastResolvedSessionId ?? codex.normalizedRelaySessionId,
+               let local = try await codex.preferredAlternative(for: trustedMac) {
+                try Task.checkCancellation()
+                guard codex.normalizedCurrentTrustedMacDeviceId == targetMacDeviceId else { return .stop }
+                if !codex.hasSavedRelaySession || codex.normalizedRelayMacDeviceId != targetMacDeviceId {
+                    codex.applyResolvedTrustedSession(.init(
+                        ok: true, macDeviceId: targetMacDeviceId, macIdentityPublicKey: trustedMac.macIdentityPublicKey,
+                        displayName: trustedMac.displayName, sessionId: room
+                    ), relayURL: base)
+                }
+                return .use(local)
+            }
             logMacSwitchState("resolve-start", targetMacDeviceId: targetMacDeviceId, codex: codex)
             guard let trustedReconnectURL = try await resolvedTrustedReconnectURL(
                 codex: codex,

@@ -1,6 +1,6 @@
 // FILE: SidebarHeaderView.swift
 // Purpose: Top sidebar bar with a centered brand block — "Remodex" over the
-//          paired computer's name with a live status dot — flanked by two
+//          paired computer's name, live status dot and route — flanked by two
 //          detached circle buttons: leading close hamburger (or the settings
 //          gear when the sidebar is the navigation root and has no close
 //          affordance) and the trailing overflow menu. All icon buttons route
@@ -31,7 +31,7 @@ struct SidebarHeaderView: View {
     var onClose: () -> Void
     var overflowActions: SidebarOverflowMenuActions
     var connectedComputerName: String? = nil
-    var isConnected: Bool = false
+    var activeRoute: MacConnectionRoute?
 
     var body: some View {
         AdaptiveGlassContainer(spacing: 10) {
@@ -72,7 +72,7 @@ struct SidebarHeaderView: View {
             if let connectedComputerName {
                 HStack(spacing: 4) {
                     Circle()
-                        .fill(isConnected ? Color.green : Color(.tertiaryLabel))
+                        .fill(activeRoute != nil ? Color.green : Color(.tertiaryLabel))
                         .frame(width: 6, height: 6)
 
                     RemodexIcon.image(systemName: "laptopcomputer", size: 11, weight: .medium)
@@ -82,7 +82,21 @@ struct SidebarHeaderView: View {
                         .font(AppFont.caption(weight: .regular))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.6)
+                        .truncationMode(.middle)
+                        .minimumScaleFactor(0.9)
+
+                    if let activeRoute {
+                        Text(verbatim: activeRoute.headerLabel)
+                            .font(AppFont.caption2(weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .strokeBorder(Color.secondary.opacity(0.6), lineWidth: 0.75)
+                            }
+                            .fixedSize()
+                    }
                 }
             }
         }
@@ -93,8 +107,8 @@ struct SidebarHeaderView: View {
 
     private var accessibilityTitleLabel: String {
         guard let connectedComputerName else { return "Remodex" }
-        let status = isConnected ? "connected to" : "paired with"
-        return "Remodex, \(status) \(connectedComputerName)"
+        guard let activeRoute else { return "Remodex, paired with \(connectedComputerName)" }
+        return "Remodex, connected to \(connectedComputerName) via \(activeRoute.rawValue)"
     }
 
     // Close affordance kept inside the sidebar so both drawer and full-width
@@ -227,6 +241,16 @@ struct SidebarHeaderView: View {
     }
 }
 
+private extension MacConnectionRoute {
+    var headerLabel: String {
+        switch self {
+        case .lan: "LAN"
+        case .privateRelay: "Self-Host"
+        case .shared: "Relay"
+        }
+    }
+}
+
 #if DEBUG
 #Preview {
     @Previewable @State var taskViewMode: SidebarTaskViewMode = .projects
@@ -244,7 +268,7 @@ struct SidebarHeaderView: View {
             onOpenSettings: {}
         ),
         connectedComputerName: "MacBook-Pro-di-Emanuele.local",
-        isConnected: true
+        activeRoute: .privateRelay
     )
 }
 #endif
