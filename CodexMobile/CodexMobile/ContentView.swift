@@ -766,6 +766,10 @@ struct ContentView: View {
                 onInitialAssistantResponseTrackingConsumed: {
                     threadIDsAwaitingInitialAssistantResponse.remove(thread.id)
                 },
+                onNavigateToThread: { destinationID in
+                    guard navigationPath.last == .thread(id: threadID) else { return }
+                    navigationPath[navigationPath.count - 1] = .thread(id: destinationID)
+                },
                 onOpenTerminal: { workingDirectory in
                     openTerminal(preferredWorkingDirectory: workingDirectory)
                 }

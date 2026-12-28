@@ -78,8 +78,6 @@ struct NewChatDraftView: View {
     @State private var hasInitializedProjectSelection = false
     @State private var isLoadingRepositoryDiff = false
     @State private var repositoryDiffPresentation: TurnDiffPresentation?
-    @State private var alertApprovalRequest: CodexApprovalRequest?
-    @State private var isApprovalAlertPresented = false
     @State private var isShowingMacHandoffConfirm = false
     @State private var macHandoffErrorMessage: String?
     @State private var isDeferringSendForFocusDismissal = false
@@ -249,14 +247,10 @@ struct NewChatDraftView: View {
             )
         }
         .turnViewAlerts(
-            alertApprovalRequest: $alertApprovalRequest,
-            isApprovalAlertPresented: $isApprovalAlertPresented,
             isShowingNothingToCommitAlert: isShowingNothingToCommitAlertBinding,
             gitSyncAlert: gitSyncAlertBinding,
             isShowingMacHandoffConfirm: $isShowingMacHandoffConfirm,
             macHandoffErrorMessage: $macHandoffErrorMessage,
-            onDeclineApproval: { _ in },
-            onApproveApproval: { _ in },
             onConfirmGitSyncAction: { action in
                 viewModel.confirmGitSyncAlertAction(
                     action,

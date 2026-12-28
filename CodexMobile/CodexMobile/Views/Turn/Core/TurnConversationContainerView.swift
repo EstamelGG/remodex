@@ -24,6 +24,7 @@ struct TurnConversationContainerView: View {
     let currentWorkingDirectory: String?
     let errorMessage: String?
     let composerRecoveryAccessory: AnyView?
+    let approvalBanner: ApprovalBanner?
     let onReportError: (String) -> Void
     let onDismissError: () -> Void
     let hasRemoteEarlierMessages: Bool
@@ -158,6 +159,12 @@ struct TurnConversationContainerView: View {
                 composerRecoveryAccessory
                     .padding(.horizontal, 12)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if let approvalBanner {
+                approvalBanner
+                    .id(approvalBanner.request.id)
+                    .padding(.horizontal, 12)
             }
 
             if let activeStructuredPromptMessage = messageLayout.activeStructuredPromptMessage,

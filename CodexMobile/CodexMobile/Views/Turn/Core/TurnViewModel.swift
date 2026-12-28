@@ -205,7 +205,8 @@ final class TurnViewModel {
 
     var input = ""
     var isSending = false
-    var isHandlingApproval = false
+    private(set) var isHandlingApproval = false
+    private(set) var failedApprovalID: String?
     var isPlanModeArmed = false
     var steeringDraftID: String?
     var isAwaitingAssistantResponse = false
@@ -2199,48 +2200,42 @@ final class TurnViewModel {
         _ request: CodexApprovalRequest,
         codex: CodexService,
         forSession: Bool = false,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: (@MainActor (Bool) -> Void)? = nil
     ) {
-        Task { @MainActor in
-            isHandlingApproval = true
-            defer { isHandlingApproval = false }
-
-            do {
-                try await codex.approvePendingRequest(request, forSession: forSession)
-                completion(true)
-            } catch {
-                // Error message already stored in CodexService.
-                if let serviceError = error as? CodexServiceError,
-                   case .noPendingApproval = serviceError {
-                    completion(true)
-                } else {
-                    completion(false)
-                }
-            }
+        respondToApproval(request, completion: completion) {
+            try await codex.approvePendingRequest(request, forSession: forSession)
         }
     }
 
-    func decline(
-        _ request: CodexApprovalRequest,
-        codex: CodexService,
-        completion: @escaping @MainActor (Bool) -> Void
-    ) {
-        Task { @MainActor in
-            isHandlingApproval = true
-            defer { isHandlingApproval = false }
+    func decline(_ request: CodexApprovalRequest, codex: CodexService) {
+        respondToApproval(request) {
+            try await codex.declinePendingRequest(request)
+        }
+    }
 
+    private func respondToApproval(
+        _ request: CodexApprovalRequest,
+        completion: (@MainActor (Bool) -> Void)? = nil,
+        send: @escaping @MainActor () async throws -> Void
+    ) {
+        guard !isHandlingApproval else {
+            completion?(false)
+            return
+        }
+        isHandlingApproval = true
+        failedApprovalID = nil
+        Task { @MainActor in
+            defer { isHandlingApproval = false }
             do {
-                try await codex.declinePendingRequest(request)
-                completion(true)
+                try await send()
+            } catch CodexServiceError.noPendingApproval {
+                // Another client already resolved the request.
             } catch {
-                // Error message already stored in CodexService.
-                if let serviceError = error as? CodexServiceError,
-                   case .noPendingApproval = serviceError {
-                    completion(true)
-                } else {
-                    completion(false)
-                }
+                failedApprovalID = request.id
+                completion?(false)
+                return
             }
+            completion?(true)
         }
     }
 

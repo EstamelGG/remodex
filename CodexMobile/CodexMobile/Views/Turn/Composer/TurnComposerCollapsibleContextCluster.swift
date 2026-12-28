@@ -1,5 +1,5 @@
 // FILE: TurnComposerCollapsibleContextCluster.swift
-// Purpose: Collapsible Local + branch picker above the composer. The chevron
+// Purpose: Collapsible project and subagent controls above the composer. The chevron
 //          toggle lives inside the accessory carousel; the expanded pills
 //          render as TurnComposerContextClusterFloatingColumn, overlaid by the
 //          secondary bar OUTSIDE the carousel's UIScrollView so they stay
@@ -15,6 +15,7 @@ import UIKit
 
 struct TurnComposerCollapsibleContextCluster: View {
     @Binding var isExpanded: Bool
+    @Environment(\.subagentAccessory) private var subagentAccessory
 
     static let toggleControlSize: CGFloat = 34
     static let columnSpacing: CGFloat = 10
@@ -47,7 +48,7 @@ struct TurnComposerCollapsibleContextCluster: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(isExpanded ? "Collapse project controls" : "Expand project controls")
-        .accessibilityHint(isExpanded ? "Hides the local and branch pickers" : "Shows the local and branch pickers")
+        .accessibilityHint(subagentAccessory == nil ? "Local and branch pickers" : "Subagents and project controls")
     }
 }
 
@@ -64,6 +65,7 @@ struct TurnComposerContextClusterFloatingColumn: View {
     let gitState: TurnComposerGitState
     let gitActions: TurnComposerGitActions
 
+    @Environment(\.subagentAccessory) private var subagentAccessory
     private let branchLabelColor = Color(.secondaryLabel)
     private var branchTextFont: Font { AppFont.subheadline() }
 
@@ -83,6 +85,10 @@ struct TurnComposerContextClusterFloatingColumn: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: TurnComposerCollapsibleContextCluster.columnSpacing) {
+            if let subagentAccessory {
+                ComposerSubagentMenu(context: subagentAccessory)
+            }
+
             if gitState.showsGitBranchSelector {
                 TurnGitBranchSelector(
                     isEnabled: gitState.isGitBranchSelectorEnabled,

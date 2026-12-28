@@ -37,7 +37,6 @@ struct SidebarThreadListView: View {
     @State private var hasInitializedProjectGroupExpansion = false
     @State private var isPinnedExpanded = true
     @State private var isChatGroupExpanded = true
-    @State private var expandedSubagentParentIDs: Set<String> = []
     // Tracks project sections whose preview cap was manually lifted with Show more.
     @State private var revealedProjectGroupIDs: Set<String> = []
 
@@ -81,13 +80,11 @@ struct SidebarThreadListView: View {
             syncExpandedProjectGroupState()
             syncRevealedProjectGroupState()
             revealSelectedThreadProjectGroup()
-            revealSelectedSubagentAncestors()
         }
         .onChange(of: groups.map(\.id)) { _, _ in
             syncExpandedProjectGroupState()
             syncRevealedProjectGroupState()
             revealSelectedThreadProjectGroup()
-            revealSelectedSubagentAncestors()
         }
         .onChange(of: collapsedProjectGroupIDsStorage) { _, _ in
             withAnimation(.snappy(duration: 0.22)) {
@@ -96,11 +93,6 @@ struct SidebarThreadListView: View {
         }
         .onChange(of: selectedThread?.id) { _, _ in
             revealSelectedThreadProjectGroup()
-            revealSelectedSubagentAncestors()
-        }
-        .onChange(of: selectedSubagentAncestorIDs) { _, _ in
-            revealSelectedThreadProjectGroup()
-            revealSelectedSubagentAncestors()
         }
     }
 
@@ -117,9 +109,7 @@ struct SidebarThreadListView: View {
     }
 
     private func pinnedGroupSection(_ group: SidebarThreadGroup) -> some View {
-        let hierarchy = SidebarSubagentHierarchy(groupThreads: group.threads)
-
-        return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             SidebarPinnedSectionHeader(
                 label: group.label,
                 isExpanded: isPinnedExpanded,
@@ -133,12 +123,8 @@ struct SidebarThreadListView: View {
             if isPinnedExpanded {
                 SidebarThreadGroupBlock(bottomPadding: 0) {
                     VStack(spacing: 2) {
-                        ForEach(hierarchy.rootThreads) { thread in
-                            threadRowTree(
-                                thread,
-                                childrenByParentID: hierarchy.childrenByParentID,
-                                pinnedRootThreadIDs: Set(hierarchy.rootThreads.map(\.id))
-                            )
+                        ForEach(SidebarProjectThreadPreviewState.rootThreads(in: group.threads)) { thread in
+                            threadRow(thread, showsProjectLabel: true)
                         }
                     }
                 }
@@ -149,11 +135,7 @@ struct SidebarThreadListView: View {
     private func projectGroupSection(_ group: SidebarThreadGroup) -> some View {
         let isExpanded = expandedProjectGroupIDs.contains(group.id)
 
-        // Skip the hierarchy / preview-cap calculations entirely when the
-        // group is collapsed. They were previously recomputed on every body
-        // pass (selection changes, badge updates, etc.) for every project in
-        // the sidebar, which dominated scroll/expand jank for users with many
-        // projects.
+        // Skip preview calculations for collapsed projects.
         return VStack(alignment: .leading, spacing: 0) {
             projectHeader(group)
                 .padding(.horizontal)
@@ -172,7 +154,6 @@ struct SidebarThreadListView: View {
 
     @ViewBuilder
     private func expandedProjectContent(_ group: SidebarThreadGroup) -> some View {
-        let hierarchy = SidebarSubagentHierarchy(groupThreads: group.threads)
         let visibleRootThreads = SidebarProjectThreadPreviewState.visibleRootThreads(
             for: group,
             selectedThread: selectedThread,
@@ -195,10 +176,7 @@ struct SidebarThreadListView: View {
         SidebarThreadGroupBlock(bottomPadding: 0) {
             VStack(spacing: 2) {
                 ForEach(visibleRootThreads) { thread in
-                    threadRowTree(
-                        thread,
-                        childrenByParentID: hierarchy.childrenByParentID
-                    )
+                    threadRow(thread)
                 }
 
                 if shouldShowMoreButton {
@@ -232,9 +210,7 @@ struct SidebarThreadListView: View {
     // affordance reads consistently. Toggling collapses just this section; the
     // create button calls back into the parent's rootless chat creator.
     private func chatGroupSection(_ group: SidebarThreadGroup) -> some View {
-        let hierarchy = SidebarSubagentHierarchy(groupThreads: group.threads)
-
-        return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             SidebarProjectSectionHeader(
                 group: group,
                 isExpanded: isChatGroupExpanded,
@@ -256,11 +232,8 @@ struct SidebarThreadListView: View {
                 // not shift everything below it.
                 SidebarThreadGroupBlock(bottomPadding: 0) {
                     VStack(spacing: 2) {
-                        ForEach(hierarchy.rootThreads) { thread in
-                            threadRowTree(
-                                thread,
-                                childrenByParentID: hierarchy.childrenByParentID
-                            )
+                        ForEach(SidebarProjectThreadPreviewState.rootThreads(in: group.threads)) { thread in
+                            threadRow(thread)
                         }
                     }
                 }
@@ -269,69 +242,19 @@ struct SidebarThreadListView: View {
         .clipped()
     }
 
-    private func threadRowTree(
-        _ thread: CodexThread,
-        childrenByParentID: [String: [CodexThread]],
-        ancestorThreadIDs: Set<String> = [],
-        pinnedRootThreadIDs: Set<String> = []
-    ) -> AnyView {
-        let childThreads = childrenByParentID[thread.id] ?? []
-        let isExpanded = expandedSubagentParentIDs.contains(thread.id)
-        let nextAncestorThreadIDs = ancestorThreadIDs.union([thread.id])
-
-        return AnyView(VStack(alignment: .leading, spacing: thread.isSubagent ? 2 : 4) {
-            threadRow(
-                thread,
-                isPinnedRow: pinnedRootThreadIDs.contains(thread.id),
-                childSubagentCount: childThreads.count,
-                isSubagentExpanded: isExpanded,
-                onToggleSubagents: childThreads.isEmpty ? nil : {
-                    toggleSubagentExpansion(parentThreadID: thread.id)
-                }
-            )
-
-            if isExpanded, !childThreads.isEmpty {
-                VStack(spacing: 2) {
-                    ForEach(childThreads) { childThread in
-                        if nextAncestorThreadIDs.contains(childThread.id) {
-                            AnyView(threadRow(childThread))
-                        } else {
-                            threadRowTree(
-                                childThread,
-                                childrenByParentID: childrenByParentID,
-                                ancestorThreadIDs: nextAncestorThreadIDs,
-                                pinnedRootThreadIDs: pinnedRootThreadIDs
-                            )
-                        }
-                    }
-                }
-                // Match project-group expansion: fade the inserted rows while the
-                // outer stack animates height, instead of sliding through siblings.
-                .transition(.opacity)
-            }
-        }
-        .clipped())
-    }
-
     private func threadRow(
         _ thread: CodexThread,
-        isPinnedRow: Bool = false,
         showsProjectLabel: Bool = false,
-        activityDiffTotals: GitDiffTotals? = nil,
-        childSubagentCount: Int = 0,
-        isSubagentExpanded: Bool = false,
-        onToggleSubagents: (() -> Void)? = nil
+        activityDiffTotals: GitDiffTotals? = nil
     ) -> some View {
-        let isSelected = selectedThread?.id == thread.id
-
-        return SidebarThreadRowView(
+        SidebarThreadRowView(
             taskViewMode: taskViewMode,
             activityDiffTotals: activityDiffTotals,
             thread: thread,
-            isSelected: isSelected,
+            isSelected: selectedThread?.id == thread.id,
             runBadgeState: runBadgeStateByThreadID[thread.id],
             isPinned: codex.isThreadPinned(thread.id),
-            pinnedProjectLabel: (isPinnedRow || showsProjectLabel) && !SidebarThreadGrouping.isRootlessChatThread(
+            pinnedProjectLabel: showsProjectLabel && !SidebarThreadGrouping.isRootlessChatThread(
                 thread,
                 projectlessRootPaths: projectlessRootPaths
             )
@@ -339,16 +262,7 @@ struct SidebarThreadListView: View {
                     ? thread.projectGroupPath.map { URL(fileURLWithPath: $0).lastPathComponent }
                     : thread.projectDisplayName)
                 : nil,
-            childSubagentCount: childSubagentCount,
-            isSubagentExpanded: isSubagentExpanded,
-            onToggleSubagents: onToggleSubagents,
-            onTap: {
-                if isSelected, childSubagentCount > 0 {
-                    onToggleSubagents?()
-                } else {
-                    onSelectThread(thread)
-                }
-            },
+            onTap: { onSelectThread(thread) },
             onRename: onRenameThread.map { handler in { newName in handler(thread, newName) } },
             onPinToggle: onPinToggleThread.map { handler in { handler(thread) } },
             onArchiveToggle: onArchiveToggleThread.map { handler in { handler(thread) } },
@@ -356,89 +270,29 @@ struct SidebarThreadListView: View {
         )
     }
 
-    // Preloads metadata only for subagent rows that are currently reachable in the sidebar tree.
+    // A search result can still be a standalone subagent when its parent isn't in the group.
     private var visibleSubagentThreadIDs: [String] {
         if taskViewMode == .activity {
             return activityThreads.filter(\.isSubagent).map(\.id)
         }
-        var visibleThreadIDs: [String] = []
 
+        var ids: [String] = []
         for group in groups {
             switch group.kind {
-            case .pinned:
-                guard isPinnedExpanded else { continue }
-                let hierarchy = SidebarSubagentHierarchy(groupThreads: group.threads)
-                for rootThread in hierarchy.rootThreads {
-                    collectVisibleSubagentThreadIDs(
-                        from: rootThread,
-                        childrenByParentID: hierarchy.childrenByParentID,
-                        ancestorThreadIDs: [],
-                        into: &visibleThreadIDs
-                    )
-                }
-            case .project:
-                guard expandedProjectGroupIDs.contains(group.id) else { continue }
-                let hierarchy = SidebarSubagentHierarchy(groupThreads: group.threads)
-                let visibleRootThreads = SidebarProjectThreadPreviewState.visibleRootThreads(
-                    for: group,
-                    selectedThread: selectedThread,
-                    isFiltering: isFiltering,
-                    manuallyExpandedGroupIDs: revealedProjectGroupIDs
-                )
-                for rootThread in visibleRootThreads {
-                    collectVisibleSubagentThreadIDs(
-                        from: rootThread,
-                        childrenByParentID: hierarchy.childrenByParentID,
-                        ancestorThreadIDs: [],
-                        into: &visibleThreadIDs
-                    )
-                }
-            case .chat:
-                guard isChatGroupExpanded else { continue }
-                let hierarchy = SidebarSubagentHierarchy(groupThreads: group.threads)
-                for rootThread in hierarchy.rootThreads {
-                    collectVisibleSubagentThreadIDs(
-                        from: rootThread,
-                        childrenByParentID: hierarchy.childrenByParentID,
-                        ancestorThreadIDs: [],
-                        into: &visibleThreadIDs
-                    )
-                }
+            case .pinned: guard isPinnedExpanded else { continue }
+            case .project: guard expandedProjectGroupIDs.contains(group.id) else { continue }
+            case .chat: guard isChatGroupExpanded else { continue }
             }
-        }
-
-        return visibleThreadIDs
-    }
-
-    private var selectedSubagentAncestorIDs: Set<String> {
-        guard let selectedThread else { return [] }
-        return subagentAncestorIDs(for: selectedThread)
-    }
-
-    private func collectVisibleSubagentThreadIDs(
-        from thread: CodexThread,
-        childrenByParentID: [String: [CodexThread]],
-        ancestorThreadIDs: Set<String>,
-        into visibleThreadIDs: inout [String]
-    ) {
-        if thread.isSubagent {
-            visibleThreadIDs.append(thread.id)
-        }
-
-        guard expandedSubagentParentIDs.contains(thread.id) else {
-            return
-        }
-
-        let nextAncestorThreadIDs = ancestorThreadIDs.union([thread.id])
-        for childThread in childrenByParentID[thread.id] ?? [] {
-            guard !nextAncestorThreadIDs.contains(childThread.id) else { continue }
-            collectVisibleSubagentThreadIDs(
-                from: childThread,
-                childrenByParentID: childrenByParentID,
-                ancestorThreadIDs: nextAncestorThreadIDs,
-                into: &visibleThreadIDs
+            guard group.threads.contains(where: \.isSubagent) else { continue }
+            let visibleThreads = SidebarProjectThreadPreviewState.visibleRootThreads(
+                for: group,
+                selectedThread: selectedThread,
+                isFiltering: isFiltering,
+                manuallyExpandedGroupIDs: revealedProjectGroupIDs
             )
+            ids.append(contentsOf: visibleThreads.filter(\.isSubagent).map(\.id))
         }
+        return ids
     }
 
     private func toggleProjectGroupExpansion(_ groupID: String) {
@@ -510,35 +364,6 @@ struct SidebarThreadListView: View {
         ) {
             expandedProjectGroupIDs.insert(selectedGroupID)
         }
-    }
-
-    private func toggleSubagentExpansion(parentThreadID: String) {
-        withAnimation(.snappy(duration: 0.22)) {
-            if expandedSubagentParentIDs.contains(parentThreadID) {
-                expandedSubagentParentIDs.remove(parentThreadID)
-            } else {
-                expandedSubagentParentIDs.insert(parentThreadID)
-            }
-        }
-    }
-
-    // Expands every visible ancestor so a selected child thread is never hidden in the tree.
-    private func revealSelectedSubagentAncestors() {
-        guard let selectedThread else { return }
-        expandedSubagentParentIDs.formUnion(subagentAncestorIDs(for: selectedThread))
-    }
-
-    private func subagentAncestorIDs(for thread: CodexThread) -> Set<String> {
-        let threadsByID = Dictionary(uniqueKeysWithValues: threads.map { ($0.id, $0) })
-        var ancestorIDs: Set<String> = []
-        var currentParentID = thread.parentThreadId
-
-        while let parentID = currentParentID, !ancestorIDs.contains(parentID) {
-            ancestorIDs.insert(parentID)
-            currentParentID = threadsByID[parentID]?.parentThreadId
-        }
-
-        return ancestorIDs
     }
 }
 

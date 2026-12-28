@@ -14,9 +14,6 @@ struct SidebarThreadRowView: View {
     let runBadgeState: CodexThreadRunBadgeState?
     let isPinned: Bool
     let pinnedProjectLabel: String?
-    let childSubagentCount: Int
-    let isSubagentExpanded: Bool
-    let onToggleSubagents: (() -> Void)?
     let onTap: () -> Void
     var onRename: ((String) -> Void)? = nil
     var onPinToggle: (() -> Void)? = nil
@@ -134,8 +131,6 @@ struct SidebarThreadRowView: View {
                     .background(Color.orange.opacity(0.12), in: Capsule())
             }
 
-            expansionToggleButton
-
             SidebarThreadSourceLabel(thread: thread, pointSize: 17)
 
             SidebarThreadStatusIcon(thread: thread, pointSize: 17)
@@ -177,28 +172,9 @@ struct SidebarThreadRowView: View {
 
     private var subagentTrailingMeta: some View {
         HStack(spacing: 4) {
-            expansionToggleButton
-
             SidebarThreadSourceLabel(thread: thread, pointSize: 17)
 
             SidebarThreadStatusIcon(thread: thread, pointSize: 17)
-        }
-    }
-
-    // MARK: - Shared
-
-    @ViewBuilder
-    private var expansionToggleButton: some View {
-        if childSubagentCount > 0, let onToggleSubagents {
-            HapticButton(action: onToggleSubagents) {
-                RemodexIcon.image(systemName: isSubagentExpanded ? "chevron.down" : "chevron.right")
-                    .font(AppFont.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isSubagentExpanded ? "Collapse subagents" : "Expand subagents")
         }
     }
 }
@@ -212,13 +188,7 @@ private struct SidebarSubagentNameLabel: View {
     @Environment(CodexService.self) private var codex
 
     var body: some View {
-        let _ = codex.subagentIdentityVersion
-        let source = thread.preferredSubagentLabel
-            ?? codex.resolvedSubagentDisplayLabel(threadId: thread.id, agentId: thread.agentId)
-            ?? "Subagent"
-        let parsed = SubagentLabelParser.parse(source)
-        let nickname = parsed.nickname.isEmpty || CodexThread.isGenericPlaceholderTitle(parsed.nickname) ? "Subagent" : parsed.nickname
-        SubagentLabelParser.styledText(nickname: nickname, roleSuffix: parsed.roleSuffix)
+        SubagentLabelParser.styledText(for: codex.resolvedSubagentDisplayLabel(for: thread))
             .font(AppFont.caption(weight: .medium))
             .lineLimit(1)
             .truncationMode(.tail)
@@ -279,7 +249,7 @@ private enum SidebarRowPreviewFixtures {
         isCreatingThread: false,
         threads: SidebarRowPreviewFixtures.allThreads,
         groups: SidebarRowPreviewFixtures.groups,
-        selectedThread: SidebarRowPreviewFixtures.allThreads[2], // Locke selected
+        selectedThread: SidebarRowPreviewFixtures.allThreads[0],
         bottomContentInset: 80,
         runBadgeStateByThreadID: SidebarRowPreviewFixtures.runBadges,
         onSelectThread: { _ in },

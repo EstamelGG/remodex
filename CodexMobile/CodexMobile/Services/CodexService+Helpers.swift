@@ -675,6 +675,15 @@ extension CodexService {
         return merged.hasMetadata ? merged : nil
     }
 
+    func resolvedSubagentDisplayLabel(for thread: CodexThread) -> String {
+        let _ = subagentIdentityVersion
+        if let label = resolvedSubagentDisplayLabel(threadId: thread.id, agentId: thread.agentId) {
+            return label
+        }
+        let agentId = thread.agentId ?? resolvedSubagentIdentity(threadId: thread.id, agentId: nil)?.agentId
+        return CodexSubagentThreadPresentation.identifierLabel(agentId: agentId, threadId: thread.id)
+    }
+
     func resolvedSubagentDisplayLabel(threadId: String?, agentId: String?) -> String? {
         if let normalizedThreadId = normalizedIdentifier(threadId),
            let thread = thread(for: normalizedThreadId),

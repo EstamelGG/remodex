@@ -20,6 +20,7 @@ struct TurnView: View {
     let isWakingMacDisplayRecovery: Bool
     private let initiallyAwaitingAssistantResponse: Bool
     private let onInitialAssistantResponseTrackingConsumed: (() -> Void)?
+    private let onNavigateToThread: ((String) -> Void)?
     var onOpenTerminal: ((String?) -> Void)? = nil
 
     @Environment(CodexService.self) private var codex
@@ -39,8 +40,6 @@ struct TurnView: View {
     @State private var isLoadingRepositoryDiff = false
     @State private var repositoryDiffPresentation: TurnDiffPresentation?
     @State private var assistantRevertSheetState: AssistantRevertSheetState?
-    @State private var alertApprovalRequest: CodexApprovalRequest?
-    @State private var isApprovalAlertPresented = false
     @State private var isShowingMacHandoffConfirm = false
     @State private var worktreeOverlayRoute: TurnWorktreeOverlayRoute?
     @State private var macHandoffErrorMessage: String?
@@ -59,12 +58,14 @@ struct TurnView: View {
         isWakingMacDisplayRecovery: Bool,
         initiallyAwaitingAssistantResponse: Bool = false,
         onInitialAssistantResponseTrackingConsumed: (() -> Void)? = nil,
+        onNavigateToThread: ((String) -> Void)? = nil,
         onOpenTerminal: ((String?) -> Void)? = nil
     ) {
         self.thread = thread
         self.isWakingMacDisplayRecovery = isWakingMacDisplayRecovery
         self.initiallyAwaitingAssistantResponse = initiallyAwaitingAssistantResponse
         self.onInitialAssistantResponseTrackingConsumed = onInitialAssistantResponseTrackingConsumed
+        self.onNavigateToThread = onNavigateToThread
         self.onOpenTerminal = onOpenTerminal
         _viewModel = State(initialValue: TurnViewModel(
             isAwaitingAssistantResponse: initiallyAwaitingAssistantResponse
@@ -153,6 +154,7 @@ struct TurnView: View {
                 currentWorkingDirectory: gitWorkingDirectory,
                 errorMessage: timelineFooterErrorMessage,
                 composerRecoveryAccessory: composerRecoveryAccessory,
+                approvalBanner: approvalBanner,
                 onReportError: { errorMessage in
                     openURL(AppEnvironment.feedbackMailtoURL(
                         errorMessage: errorMessage,
@@ -357,7 +359,6 @@ struct TurnView: View {
             isThreadRunning: isThreadRunning,
             isConnected: codex.isConnected,
             scenePhase: scenePhase,
-            approvalRequestChangeToken: approvalRequestChangeToken,
             photoPickerItems: viewModel.photoPickerItems,
             onTask: {
                 await prepareThreadIfReady(
@@ -427,9 +428,6 @@ struct TurnView: View {
                     viewModel.saveLifecycleLocalDraft(codex: codex, threadID: thread.id)
                 }
                 handleVoiceScenePhaseChange(phase)
-            },
-            onApprovalRequestChanged: {
-                syncApprovalAlertPresentation()
             }
         )
         .onDisappear {
@@ -539,39 +537,10 @@ struct TurnView: View {
             }
         }
         .turnViewAlerts(
-            alertApprovalRequest: $alertApprovalRequest,
-            isApprovalAlertPresented: $isApprovalAlertPresented,
             isShowingNothingToCommitAlert: isShowingNothingToCommitAlertBinding,
             gitSyncAlert: gitSyncAlertBinding,
             isShowingMacHandoffConfirm: $isShowingMacHandoffConfirm,
             macHandoffErrorMessage: $macHandoffErrorMessage,
-            onDeclineApproval: { request in
-                viewModel.decline(request, codex: codex) { didSucceed in
-                    if didSucceed {
-                        syncApprovalAlertPresentation()
-                    } else {
-                        restoreApprovalAlert(afterFailureOf: request)
-                    }
-                }
-            },
-            onApproveApproval: { request in
-                viewModel.approve(request, codex: codex) { didSucceed in
-                    if didSucceed {
-                        syncApprovalAlertPresentation()
-                    } else {
-                        restoreApprovalAlert(afterFailureOf: request)
-                    }
-                }
-            },
-            onApproveForSession: thread.runtimeProvider == .opencode ? { request in
-                viewModel.approve(request, codex: codex, forSession: true) { didSucceed in
-                    if didSucceed {
-                        syncApprovalAlertPresentation()
-                    } else {
-                        restoreApprovalAlert(afterFailureOf: request)
-                    }
-                }
-            } : nil,
             onConfirmGitSyncAction: { alertAction in
                 viewModel.confirmGitSyncAlertAction(
                     alertAction,
@@ -1151,7 +1120,6 @@ struct TurnView: View {
     }
 
     private func handleInitialAppear(activeTurnID: String?) {
-        syncApprovalAlertPresentation()
         if initiallyAwaitingAssistantResponse && !hasConsumedInitialAssistantResponseTracking {
             hasConsumedInitialAssistantResponseTracking = true
             viewModel.isAwaitingAssistantResponse = true
@@ -1516,28 +1484,21 @@ struct TurnView: View {
         )
     }
 
-    private var approvalForThread: CodexApprovalRequest? {
-        codex.pendingApproval(for: thread.id)
-    }
-
-    private var approvalRequestChangeToken: String? {
-        guard let request = approvalForThread else {
-            return nil
-        }
-
-        let reason = request.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let command = request.command?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return [request.id, reason, command].joined(separator: "|")
-    }
-
-    private func syncApprovalAlertPresentation() {
-        alertApprovalRequest = approvalForThread
-        isApprovalAlertPresented = alertApprovalRequest != nil
-    }
-
-    private func restoreApprovalAlert(afterFailureOf request: CodexApprovalRequest) {
-        alertApprovalRequest = approvalForThread ?? request
-        isApprovalAlertPresented = alertApprovalRequest != nil
+    private var approvalBanner: ApprovalBanner? {
+        guard let request = codex.pendingApproval(for: thread.id) else { return nil }
+        let allowsPattern = currentResolvedThread.runtimeProvider == .opencode
+            && (request.method == "item/commandExecution/requestApproval"
+                || request.method == "item/command_execution/request_approval")
+        return ApprovalBanner(
+            request: request,
+            isLoading: viewModel.isHandlingApproval,
+            didFail: viewModel.failedApprovalID == request.id,
+            onApprove: { viewModel.approve(request, codex: codex) },
+            onDecline: { viewModel.decline(request, codex: codex) },
+            onApproveForSession: allowsPattern ? {
+                viewModel.approve(request, codex: codex, forSession: true)
+            } : nil
+        )
     }
 
     private var parentThread: CodexThread? {
@@ -1577,8 +1538,7 @@ struct TurnView: View {
             if let parentThread = parentThread {
                 SubagentParentAccessoryCard(
                     parentTitle: parentThread.displayTitle,
-                    agentLabel: codex.resolvedSubagentDisplayLabel(threadId: thread.id, agentId: thread.agentId)
-                        ?? "Subagent",
+                    agentLabel: codex.resolvedSubagentDisplayLabel(for: currentThread),
                     onTap: { openThread(parentThread.id) }
                 )
                 .padding(.horizontal, 12)
@@ -1706,6 +1666,7 @@ struct TurnView: View {
                 onCancelVoiceRecording: cancelVoiceInputIfNeeded,
                 onSend: handleSend
             )
+            .modifier(ComposerSubagentAccessory(parentID: currentThread.id, onOpen: openThread))
         }
     }
 
@@ -1824,6 +1785,7 @@ struct TurnView: View {
     }
 
     private func openThread(_ threadId: String) {
+        onNavigateToThread?(threadId)
         codex.activeThreadId = threadId
         codex.markThreadAsViewed(threadId)
         Task { @MainActor in

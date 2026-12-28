@@ -356,11 +356,16 @@ struct CodexSubagentThreadPresentation: Identifiable, Hashable, Sendable {
             return trimmedRole.capitalized
         }
 
-        let compactThreadId = threadId.trimmingCharacters(in: .whitespacesAndNewlines)
-        if compactThreadId.count > 14 {
-            return "Agent \(compactThreadId.suffix(8))"
+        return Self.identifierLabel(agentId: agentId, threadId: threadId)
+    }
+
+    static func identifierLabel(agentId: String?, threadId: String) -> String {
+        let agent = agentId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let id = agent.isEmpty ? threadId.trimmingCharacters(in: .whitespacesAndNewlines) : agent
+        if id.count > 14 {
+            return "Agent \(id.suffix(8))"
         }
-        return compactThreadId.isEmpty ? "Agent" : compactThreadId
+        return id.isEmpty ? "Agent" : id
     }
 
     private func sanitizedAgentIdentity(_ value: String?) -> String? {

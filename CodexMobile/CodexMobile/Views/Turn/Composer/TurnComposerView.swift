@@ -129,12 +129,14 @@ struct TurnComposerView: View {
     // from the bottom bar) so it survives the composer collapsing mid-flow.
     @State private var showsRuntimeOverlay = false
 
+    @Environment(\.subagentAccessory) private var subagentAccessory
     @Environment(\.pinnedPlanAccessory) private var pinnedPlanAccessory
 
     // Whether the carousel row (chevron, file changes, plan, queued) has
     // anything to show; mirrors the pills rendered by TurnComposerSecondaryBar.
     private var hasSecondaryBarContent: Bool {
         hasWorkingDirectory
+            || subagentAccessory != nil
             || activeFileChangeStatus != nil
             || threadGoal != nil
             || pinnedPlanAccessory != nil

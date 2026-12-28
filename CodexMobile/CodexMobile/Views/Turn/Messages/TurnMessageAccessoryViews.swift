@@ -24,26 +24,27 @@ struct DiffCountsLabel: View {
 struct ApprovalBanner: View {
     let request: CodexApprovalRequest
     let isLoading: Bool
+    let didFail: Bool
     let onApprove: () -> Void
     let onDecline: () -> Void
+    let onApproveForSession: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             RemodexIcon.label("Approval request", systemName: "checkmark.shield")
                 .font(AppFont.subheadline())
 
-            if let command = request.command, !command.isEmpty {
-                Text(command)
-                    .font(AppFont.mono(.callout))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-            } else if let reason = request.reason, !reason.isEmpty {
-                Text(reason)
+            ViewThatFits(in: .vertical) {
+                details.fixedSize(horizontal: false, vertical: true)
+                ScrollView { details }
+            }
+            .frame(maxHeight: 160)
+            .textSelection(.enabled)
+
+            if didFail {
+                Text("Couldn’t send your response. Try again.")
                     .font(AppFont.callout())
-            } else {
-                Text(request.method)
-                    .font(AppFont.callout())
+                    .foregroundStyle(.red)
             }
 
             HStack {
@@ -58,11 +59,41 @@ struct ApprovalBanner: View {
                     onDecline()
                 })
                 .buttonStyle(.bordered)
+
+                if isLoading {
+                    ProgressView()
+                }
             }
-            .disabled(isLoading)
+
+            if let onApproveForSession {
+                Button("Always allow this pattern", action: onApproveForSession)
+                    .font(AppFont.callout())
+            }
         }
+        .disabled(isLoading)
         .padding()
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var details: some View {
+        let reason = request.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let command = request.command?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return VStack(alignment: .leading, spacing: 8) {
+            if !reason.isEmpty {
+                Text(reason)
+            } else if command.isEmpty {
+                Text("Codex is requesting permission to continue.")
+            }
+            if !command.isEmpty {
+                Text(command)
+                    .font(AppFont.mono(.callout))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .font(AppFont.callout())
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

@@ -24,6 +24,7 @@ struct TurnComposerSecondaryBar: View {
     let gitState: TurnComposerGitState
     let gitActions: TurnComposerGitActions
 
+    @Environment(\.subagentAccessory) private var subagentAccessory
     @Environment(\.pinnedPlanAccessory) private var pinnedPlanAccessory
     @State private var isContextClusterExpanded = false
     @State private var displayedFileChangeStatus: FileChangeStatusSnapshot?
@@ -48,6 +49,10 @@ struct TurnComposerSecondaryBar: View {
             HStack(alignment: .bottom, spacing: 8) {
                 if hasWorkingDirectory {
                     TurnComposerCollapsibleContextCluster(isExpanded: $isContextClusterExpanded)
+                        .id(AccessoryID.context)
+                } else if let subagentAccessory {
+                    // Quick chats have no project controls to expand.
+                    ComposerSubagentMenu(context: subagentAccessory)
                         .id(AccessoryID.context)
                 }
 
